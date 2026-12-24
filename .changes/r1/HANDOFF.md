@@ -1,6 +1,6 @@
 # AutoDevFlow · R1 开发交接
 
-2026-12-25 · 后续原型只在 `/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow` 开发。Helio-skills 保留迁移前的材料。先读[原型说明](prototype/README.md)，下一个待验证问题是 P06。
+2026-12-25 · 后续原型只在 `/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow` 开发。Helio-skills 保留迁移前的材料。先读[原型说明](prototype/README.md)，P06 已通过真人验收，运行名为 p06-01。
 
 ## 第一版的取舍
 
@@ -64,7 +64,7 @@ sequenceDiagram
 | P03 | 同一 Chat 能否连续接收两张工单？ | 本机 p03-01 通过。同一 Codex Chat、两个不同请求均为 done / own / success。第二轮复述了上轮代号，并用轮间新增的随机值生成正确产物。 |
 | P04 | 校验失败能否从断点恢复？ | 本机 p04-01 通过。第二轮回复后移走 result.json，校验失败并记录断点。还原后离线恢复成功，两个请求 ID 未变，Orca 历史仍只有两张工单。 |
 | P05 | 真人反馈如何改变下一步？ | 本机 p05-01 通过。展示示例排序后，无反馈恢复被拦截。真人选择“继续”，恢复生成候选 T-02，重复恢复未改写。修改分支用模拟反馈验证，只生成返工要求。未派发工单。 |
-| P06 | 最小流程能否完整跑通？ | 将前五项串成一次真实交付，保留验收和人工反馈记录。 |
+| P06 | 最小流程能否完整跑通？ | 本机 p06-01 通过。T-02、T-03 同一 Chat 生成执行清单。缺文件两次退出 1，还原后 T-01 在新 Chat 完整读回清单和随机交接码。三轮均为 done / own / success，另查两份历史分别只有 2 和 1 张工单。无反馈恢复退出 1。真人回复“继续”后离线恢复得到 accepted，重复恢复及复核未改写记录。 |
 
 P03 和 P04 只验证了两张微型工单。P04 只覆盖回执齐全、产物缺失且失败已记录的断点，未验证派发途中中断或回执丢失。实验脚本和复核方式见[原型说明](prototype/README.md)。整批交给 Agent 与逐张派发的取舍仍开放。
 
@@ -78,8 +78,11 @@ node .changes/r1/prototype/order.mjs .changes/r1/prototype/example.md
 node .changes/r1/prototype/reuse.mjs verify p03-01
 node .changes/r1/prototype/recover.mjs verify p04-01
 node .changes/r1/prototype/feedback.mjs verify p05-01
-node --test .changes/r1/prototype/feedback.test.mjs
+node .changes/r1/prototype/delivery.mjs verify p06-01
+node --test .changes/r1/prototype/*.test.mjs
 ```
+
+P06 的清单在 `prototype/runs/p06-01/checklist.md`。同目录下 decision.json 保存真人反馈，next.json 保存验收结论。本轮限定示例索引和预设的缺文件断点。
 
 新实验使用新的运行名。研究原件只读，早期提案与当前决策有差异时以本交接中的已确认选择为准。
 

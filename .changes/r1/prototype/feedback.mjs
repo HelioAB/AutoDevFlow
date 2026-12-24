@@ -32,7 +32,9 @@ if (action === 'run') {
 } else {
   const paused = load('paused')
   assert.ok(paused.reviewId)
-  assert.deepEqual(paused, {run, reviewId:paused.reviewId, step:'review-order', previewHash:hash('preview')})
+  const {step} = paused
+  assert.ok(['review-order', 'review-delivery'].includes(step))
+  assert.deepEqual(paused, {run, reviewId:paused.reviewId, step, previewHash:hash('preview')})
   const preview = load('preview')
   assert.equal(preview.run, run)
   const reviewHash = hash('paused')
@@ -49,9 +51,16 @@ if (action === 'run') {
     const decision = load('decision')
     validate(decision.choice, decision.note)
     assert.deepEqual(decision, {run, reviewHash, choice:decision.choice, note:decision.note})
-    const next = decision.choice === 'continue'
-      ? {step:'candidate', ticket:preview.order.split(' → ')[0]}
-      : {step:'revise-order', instruction:decision.note}
+    let next
+    if (step === 'review-delivery') {
+      next = decision.choice === 'continue'
+        ? {step:'accepted', artifact:'checklist.md'}
+        : {step:'revise-delivery', instruction:decision.note}
+    } else {
+      next = decision.choice === 'continue'
+        ? {step:'candidate', ticket:preview.order.split(' → ')[0]}
+        : {step:'revise-order', instruction:decision.note}
+    }
     const expected = {run, decisionHash:hash('decision'), ...next}
     if (action === 'resume' && !existsSync(file('next'))) save('next', expected)
     assert.deepEqual(load('next'), expected)

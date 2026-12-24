@@ -93,3 +93,33 @@ node feedback.mjs verify p05-02
 - decide 只记录一次决定。modify 必须有非空意见，恢复后只生成 revise-order 和意见，不给出候选工单。
 - 暂停、决定和下一步各自保存前一份文件的摘要。恢复和复核会检查关联，重复恢复只比对已有结果。记录不一致时保留现场检查。摘要用于发现意外变化，无法认证反馈人或识别首次恢复前被直接改写的有效决定。
 - 本轮只验证下一步的选择和保存。没有调用 Orca、执行返工或验证返工后的再次评审。候选工单仍需经过实际验收门槛才能派发。
+
+## P06 交付一份执行清单
+
+本机 p06-01 的输入是 example.md。三张微型工单的任务定义在 delivery.mjs 的 prompts 中，按 P02 排序结果执行。清单里的空框供体验者使用，工单验收状态以运行记录为准。
+
+1. T-02 在新 Chat 里读取索引，生成 plan.json。脚本独立排序，核对运行名和完整顺序后生成带随机交接码的 input.json。
+2. T-03 复用这个 Chat 生成 checklist.md。脚本检查清单内容后故意移到 held.md，触发缺文件错误。failed.json 保存断点、两个请求 ID 和上游摘要。文件还原并通过校验后才允许启动读者。
+3. T-01 在另一个 Chat 里只收到文件路径和读取要求。脚本比对整份 Markdown（忽略首尾空白），检查三轮回执与历史，保存 preview.json 和 paused.json。
+4. 展示清单，等待真人选择。继续会生成 accepted 记录，修改会生成 revise-delivery 和原始意见。这里只记录返工要求。反馈和下一步沿用 P05 的摘要关联方式。
+
+本机 p06-01 已通过。无反馈恢复退出 1，真人回复“继续”后禁用 Orca 调用，恢复得到 accepted。再次恢复和离线复核后，22 个文件的内容和修改时间均未变化。可用 `node delivery.mjs verify p06-01` 复核。
+
+在本目录逐条运行。前两条预期退出 1，确认是 checklist.md 缺失且已有 failed.json 后再还原。第一次成功恢复会真实启动读者，之后无反馈时再次恢复应退出 1。
+
+```sh
+node delivery.mjs run p06-02
+node delivery.mjs resume p06-02
+mv runs/p06-02/held.md runs/p06-02/checklist.md
+node delivery.mjs resume p06-02
+node delivery.mjs resume p06-02
+
+# 收到真人反馈后只执行相应的一行，意见按原文填写
+node delivery.mjs decide p06-02 continue '继续'
+node delivery.mjs decide p06-02 modify '在每行补充依赖'
+
+node delivery.mjs resume p06-02
+node delivery.mjs verify p06-02
+```
+
+只覆盖上述预设断点。passed.json 在启动读者前独占创建，若已有该文件但回执缺失，停止并人工核实 Orca。请勿删除记录重发。verify 只读本机记录，要求已有反馈和下一步。用 `node --test *.test.mjs` 可脱离 Orca 和本机记录运行模拟测试。
