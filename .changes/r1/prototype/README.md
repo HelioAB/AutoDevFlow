@@ -50,3 +50,20 @@ node reuse.mjs run p03-02
 3. 每轮分别保存 send、wait、read 回执。检查同一会话、不同请求、独占成功轮次，以及完整历史和两条工单原文。超时只续等原请求。异常或中断后保留现场，原型不支持断点恢复。
 
 本机 p03-01 两轮实测通过。离线复核依赖当时的提示原文及本地 runs/ 记录。代号和文件分开检查，未隔离 Agent 对其他文件或外部历史的访问。实验仅覆盖短对话。
+
+## P04 从第二轮产物校验失败处恢复
+
+在本目录用 `node recover.mjs verify p04-01` 离线复核本机记录。要重新实验，换一个新运行名，逐条执行。前两条预期退出码均为 1。确认报错是 result.json 缺失且已生成 failed.json，再继续。
+
+```sh
+node recover.mjs run p04-02
+node recover.mjs resume p04-02
+mv runs/p04-02/held.json runs/p04-02/result.json
+ORCA_CLI_COMMAND=/usr/bin/false node recover.mjs resume p04-02
+node recover.mjs verify p04-02
+```
+
+- run 调用 P03 的 checkpoint 模式，实际开一个 Chat 并串行派发两次。第二轮回复和输入检查通过、回执落盘后，将 result.json 移到 held.json。缺失产物触发校验失败，failed.json 记录步骤、错误、会话、请求 ID 和上游文件摘要。
+- resume 在新进程中比对原始回执和输入的摘要，只重跑 result.json 校验。修复前不会生成 passed.json。修复后写入 passed.json，保留 failed.json 作为历史。已通过的运行用 verify 复核，避免重复写入。verify 还会离线执行 P03 的完整检查。
+- 本机 p04-01 实测两轮均为 done / own / success。缺文件时连续两次退出 1，还原后禁用 Orca 命令仍退出 0。恢复后另用 Orca 读回完整历史，与 read2.json 一致，只有两条用户工单。另在副本中改动 send2.json，恢复被拦截。
+- 仅验证已记录的产物校验失败。没有 failed.json 时不要尝试重发，先核实现场。离线复核依赖本机记录，无法检查保存回执之后的会话变化。

@@ -6,9 +6,9 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const [, , action, run] = process.argv
-assert.ok(['run', 'verify'].includes(action) && run && /^[a-z0-9-]+$/.test(run),
-  '用法 node reuse.mjs run|verify 运行名')
-const live = action === 'run'
+assert.ok(['run', 'verify', 'checkpoint'].includes(action) && run && /^[a-z0-9-]+$/.test(run),
+  '用法 node reuse.mjs run|verify|checkpoint 运行名')
+const live = action !== 'verify'
 const root = resolve(fileURLToPath(new URL('../../../', import.meta.url)))
 const path = '.changes/r1/prototype/runs/' + run
 const dir = fileURLToPath(new URL('./runs/' + run, import.meta.url))
@@ -111,6 +111,7 @@ try {
       assert.deepEqual(entries.slice(0, boundary), result(history).entries)
       assert.equal(last.text.trim(), code)
       assert.deepEqual(load('plan'), plan)
+      if (action === 'checkpoint') break
       assert.deepEqual(load('result'), {run, value:plan.marker + '-' + plan.salt})
     }
     console.log('验收通过', n)
