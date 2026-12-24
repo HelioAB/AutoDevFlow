@@ -67,3 +67,29 @@ node recover.mjs verify p04-02
 - resume 在新进程中比对原始回执和输入的摘要，只重跑 result.json 校验。修复前不会生成 passed.json。修复后写入 passed.json，保留 failed.json 作为历史。已通过的运行用 verify 复核，避免重复写入。verify 还会离线执行 P03 的完整检查。
 - 本机 p04-01 实测两轮均为 done / own / success。缺文件时连续两次退出 1，还原后禁用 Orca 命令仍退出 0。恢复后另用 Orca 读回完整历史，与 read2.json 一致，只有两条用户工单。另在副本中改动 send2.json，恢复被拦截。
 - 仅验证已记录的产物校验失败。没有 failed.json 时不要尝试重发，先核实现场。离线复核依赖本机记录，无法检查保存回执之后的会话变化。
+
+## P05 真人反馈如何改变下一步
+
+本机 p05-01 用 P02 示例排序做体验点。脚本展示 T-02 → T-03 → T-01 后暂停。此时 resume 退出 1，目录中只有 preview.json 和 paused.json。体验者在对话中回复“继续”，由操作者原样记入 decision.json。新进程恢复后，next.json 给出首张候选工单 T-02。再次恢复时文件编号和修改时间未变。
+
+在本目录运行 `node feedback.mjs verify p05-01` 只读复核。运行 `node --test feedback.test.mjs` 可在临时目录模拟两种选择，无需本机记录或 Orca。
+
+重新体验时换新运行名，逐条执行。第二条预期退出 1。把排序结果展示给体验者，收到反馈后只执行对应的一条 decide。
+
+```sh
+node feedback.mjs run p05-02
+node feedback.mjs resume p05-02
+
+# 继续
+node feedback.mjs decide p05-02 continue '继续'
+# 或修改，替换为实际意见
+node feedback.mjs decide p05-02 modify '在每个编号旁显示工单名称'
+
+node feedback.mjs resume p05-02
+node feedback.mjs resume p05-02
+node feedback.mjs verify p05-02
+```
+
+- decide 只记录一次决定。modify 必须有非空意见，恢复后只生成 revise-order 和意见，不给出候选工单。
+- 暂停、决定和下一步各自保存前一份文件的摘要。恢复和复核会检查关联，重复恢复只比对已有结果。记录不一致时保留现场检查。摘要用于发现意外变化，无法认证反馈人或识别首次恢复前被直接改写的有效决定。
+- 本轮只验证下一步的选择和保存。没有调用 Orca、执行返工或验证返工后的再次评审。候选工单仍需经过实际验收门槛才能派发。
