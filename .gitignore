@@ -34,3 +34,7 @@ $RECYCLE.BIN/
 /.codex/config.toml
 
 .scratch/
+
+# Python bytecode caches
+__pycache__/
+*.pyc

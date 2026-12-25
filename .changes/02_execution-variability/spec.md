@@ -4,20 +4,23 @@
 
 按[共识](consensus.md)先验证调度能力，再根据调度结果和负责人试用反馈规划配置控制。两阶段各自验收。配置控制尚未验证时，可独立确认调度成功。成功使用默认配置也不能证明可以主动指定配置。
 
-### r-06 · 当前执行范围（直接测流程）
+### r-07 · 下一轮范围（建议：补齐最小完整调度闭环）
 
-根据负责人决定与 [r-05 调查报告](r-05/prototype/trial/report.md)，只验证 B 组 V2（普通 Codex `GPT-6.3-Astra low` → codex-glm `glm-5.3 high`）的受管 CLI 端到端流程能否自动跑通。保留 [r-01](r-01/prototype/trial/report.md)、[r-02](r-02/prototype/trial/report.md)、[r-03](r-03/prototype/trial/report.md)、[r-04](r-04/prototype/trial/report.md)、[r-05](r-05/prototype/trial/report.md) 原始结论和现场。
+在 r-06 已证实 B 组 V2（`GPT-6.3-Astra low` → `glm-5.3 high`）的**主动派发、抵达与执行、完成与取回**后，下一轮优先验证第一阶段其余三项调度能力，以完成最小调度流程的完整性验证：
 
-- **不再强卡的 Orca 接口项**：鉴于 Orca `1.4.320` 的 `orca agent read --json` 统一对所有终端 `codex`（含 `codex-glm` 与 `codex-ds`）剥离 `clipping`、`warnings`、`tool-result.output` 和 `turnId`，且 `--limit` 上限为 `50`、任意工具输出/入参超 `1200` 字符即置 `limited=true`，**r-06 不再要求证明 `limited=true` 无害，也不再要求从 `agent read` 校验收信正文或 `turnId`**。
-- **保留的核心验收防线**：
-  1. 发前锁定项目真实路径、Git 根、唯一 Orca 工作区、双方实例/handle/pane/命令/Profile、`READY` 基线与独占空目录（无链接、核对 `inode`）。
-  2. 发起方内存生成互异 24 位十六进制 `A`、`C`，仅经 `orchestration send` 派发一次。
-  3. 等待期间忽略 `limited=true`（不因该标记提前中止），持续只读轮询同一请求。
-  4. 当 `state == "done"`、基线未变、新增 `user` 消息为 1 条且出现新 `assistant` 终答后，直接按字节核对：
-     - 终答不包含截断标记（如 `… (truncated)`），且字节严格等于 `A LF C` 或 `A LF C LF`；
-     - 独占目录仅含普通单链接 `a.txt`（无跟随链接打开），字节严格等于 `A` 或 `A LF`。
-  5. `limited` 仅作为观察值记录在报告中；若上述两项随机字节校验均匹配，即算派发、执行、取回三项通过。
-- V1 不复跑。不扩测模型对比、自动启动、复用、交接、其他入口、原生直调、成本对照或配置控制。手机由负责人自行体验。
+1. **自动启动**：由发起方 `I` 自行通过 Orca 打开目标 `W` 终端并确认身份与 `READY` 归属（不再由外部提前开好）。
+2. **会话复用**：向同一 `W` 会话派发独立后续任务，验证其能直接引用仅出现在前轮对话中的随机代号（排除文件读取与人工重送历史）。
+3. **干净交接**：新开无继承、非恢复的 `W` 会话，核实初始历史干净，仅凭交接文件路径继续工作。
+
+判据继续沿用 r-06 策略：`limited=true` 仅作为观察值记录、不作为中止条件，继续拒绝 `… (truncated)` / `... (truncated)` 截断标记并做严格随机值/字节核验。暂缓配置控制与正式费用核算。手机端体验已由负责人手动确认完整可用，不再纳入后续验证。
+
+### r-06 · 历史范围（已完成 V2 派发、执行、取回实测）
+
+根据负责人决定与 [r-05 调查报告](r-05/prototype/trial/report.md)，r-06 验证了 B 组 V2（普通 Codex `GPT-6.3-Astra low` → codex-glm `glm-5.3 high`）受管 CLI 端到端流程（见 [r-06 报告](r-06/prototype/trial/report.md) 与 [现场记录](r-06/prototype/orca/runs/V2-cli-r06-da99cd95/record.md)）。保留 [r-01](r-01/prototype/trial/report.md)、[r-02](r-02/prototype/trial/report.md)、[r-03](r-03/prototype/trial/report.md)、[r-04](r-04/prototype/trial/report.md)、[r-05](r-05/prototype/trial/report.md) 原始结论和现场。
+
+- **不再强卡的 Orca 接口项**：鉴于 Orca `1.4.320` 的 `orca agent read --json` 统一对所有终端 `codex`（含 `codex-glm` 与 `codex-ds`）剥离 `clipping`、`warnings`、`tool-result.output` 和 `turnId`，且 `--limit` 上限为 `50`、任意工具输出/入参超 `1200` 字符即置 `limited=true`，r-06 不再要求证明 `limited=true` 无害，也不再要求从 `agent read` 校验收信正文或 `turnId`。
+- **执行与核验结果**：发起方 `I` 在自身进程树内单次调用 [r-06/prototype/dispatch.py](r-06/prototype/dispatch.py)，0 重试完成派发；13 次轮询第 2–13 次均观察到 `limited=true`（`final_limited=true`），但终答无截断标记且两项随机字节摘要均严格匹配预期。派发、执行、取回三项通过。
+- 本轮未复跑 V1，未扩测模型对比、自动启动、复用、交接、其他入口、原生直调、成本对照或配置控制。
 
 ### r-05 · 历史范围（已完成调查与门禁记录）
 
@@ -41,8 +44,8 @@ B、C 的核心验收要求双方都绑定到本项目唯一 Orca 工作区。�
 
 以下勾选仅表示同一受管路径有六项成功证据。CLI 和 Chat 箭头分别表示受管发起端与接收端。原生实证保留在各行说明中，工程交付与路径成功分别验收。
 
-- [ ] **V1** codex-glm → codex-ds。[A 组](r-02/prototype/codex/runs/V1-347221/record.md)已启动、派发、执行，取回中止。
-- [ ] **V2** Codex → codex-glm。[A 组六项通过](r-01/prototype/codex/runs/V2-cli-675c/record.md)。[旧 Chat 探测](r-02/prototype/codex/runs/V2-8b6848/record.md)当时未能绑定。
+- [ ] **V1** codex-glm → codex-ds。[A 组](r-02/prototype/codex/runs/V1-347221/record.md)已启动、派发、执行，取回中止；[B 组 r-04](r-04/prototype/orca/runs/V1-cli-dbbd8b59/record.md)派发、执行、取回三项通过（自动启动、复用、交接暂未扩测）。
+- [ ] **V2** Codex → codex-glm。[A 组六项通过](r-01/prototype/codex/runs/V2-cli-675c/record.md)。[旧 Chat 探测](r-02/prototype/codex/runs/V2-8b6848/record.md)当时未能绑定；[B 组 r-06](r-06/prototype/trial/report.md)受管 CLI 派发、执行、取回三项通过（自动启动、复用、交接待 r-07 补齐）。
 
 [第三轮 Profile 预检](r-03/prototype/orca/runs/V1-cli-99a1f3/record.md) 证实两种终端可启动，原生线程 ID 不能直接用于 Orca 的 agent show/read。未确认空 ID 的原因。
 
@@ -58,6 +61,10 @@ B、C 的核心验收要求双方都绑定到本项目唯一 Orca 工作区。�
 
 - [T-01 只读调查](r-05/prototype/investigation.md)证实：Orca `1.4.320` 的 `orca agent read --json` 内部将 `--limit` 静默钳制为默认 `40`、上限 `50`；只要任意消息或工具记录超过 `1200` 字符（或总响应体超 `512 KiB`、单条 blocks 超 `6`、metadata 超 `512`），即返回 `limited=true`，且不暴露 `clipping`、`warnings`、`tool-result.output` 与 `turnId`。该限制适用于所有终端 `codex` CLI（含 `codex-glm` 与 `codex-ds`；V1 通过仅因当次未触发裁剪阈值）。
 - [T-02 判据原型](r-05/prototype/criteria.md)（7/7 本地测试通过）与 [T-03 门禁记录](r-05/prototype/orca/runs/V2-cli-r05-gated/record.md)按当时严格判据停止于发前，未消耗真实调用。
+
+### r-06 受管 CLI 结果
+
+- [V2 实测现场](r-06/prototype/orca/runs/V2-cli-r06-da99cd95/record.md)（`GPT-6.3-Astra low` → `glm-5.3 high`）在 `r-06/prototype/dispatch.py`（10/10 本地替身测试通过）下由发起方 `I` 单次调用完成：`orchestration send` 回执 `msg_6f1f71f115f7`，0 重试；13 次只读轮询中第 2–13 次均观察到 `limited=true`（`final_limited=true`），但 `W` 终答完整且无截断标记，终答（49 字节无 LF）与 `O_NOFOLLOW` 核验的 `a.txt`（24 字节无 LF）均严格匹配预期 SHA-256 摘要，独立只读复核一致。主动派发、抵达与执行、完成与取回三项通过（见 [r-06 报告](r-06/prototype/trial/report.md)）。
 
 ### r-05 实测步骤（历史留档，r-06 改为直接测流程）
 
@@ -101,11 +108,21 @@ B、C 的核心验收要求双方都绑定到本项目唯一 Orca 工作区。�
 - 发前复核项目真实路径、工作区、目标 Harness、所需 Profile 和会话归属。目标失效、重名、归属不清、意外回退或产物冲突时暂停该路径，保留现场。不能以放宽配置要求为由改投其他执行端。
 - 入口受阻时记录限制，不改投其他入口或 Harness。超时只续等原请求，归属不明时不重发。确认终止后方可另建现场重试。
 
-### r-05 交付
+### 已知风险与暂缓事项
 
-- [ ] 提交只读调查记录，说明受限标记的已知语义、证据缺口、影响和复现方式，区分 Orca 接口行为与本地检查逻辑。
-- [ ] 提交取回判据和正反例结果。受阻时说明无法安全放行的条件、影响与恢复建议。
-- [ ] 提交新 V2 现场和报告，按身份、消息、轮次、脱敏摘要与独立文件检查复核。分别判断派发、执行、取回，未到步骤写明原因。仅同一受管路径三项全证实才算本轮路径成功。单列工程交付、负责人亲试指引和未验证项，不代替完整六项或本人接受。
+- **长对话或长任务 `limited=true` 风险**：r-06 仅证实短任务下 `limited=true` 未影响 `W` 终答完整性；长对话或长任务场景下 `orca agent read` 是否会裁剪或截断终答本身尚未验证。后续脚本须持续保留 `… (truncated)` / `... (truncated)` 截断标记拦截，并在真实长任务中继续观察。
+- **费用核算暂缓**：本地 Codex 原生 `rollout` 仅含 Token 统计，不含账单单价或实付金额。当前优先跑通剩余调度项与最小流程完整性，正式费用记录与成本优化留待后续整体流程优化阶段补充。
+- **手机端体验**：已由负责人手动执行并确认能够体验完整功能，后续不再列为待验证项。
+
+### r-06 交付（已完成）
+
+- [x] 提交 [dispatch.py](r-06/prototype/dispatch.py) 与 [test_dispatch.py](r-06/prototype/test_dispatch.py)（10/10 本地替身测试通过）。
+- [x] 提交新 V2 现场 [V2-cli-r06-da99cd95/record.md](r-06/prototype/orca/runs/V2-cli-r06-da99cd95/record.md) 与 [r-06 报告](r-06/prototype/trial/report.md)，`limited` 观察值、随机字节摘要与独立只读复核完整匹配，派发、执行、取回三项通过。
+
+### r-05 交付（历史）
+
+- [x] 提交只读调查记录 [investigation.md](r-05/prototype/investigation.md)，说明受限标记的已知语义、证据缺口、影响和复现方式，区分 Orca 接口行为与本地检查逻辑。
+- [x] 提交取回判据 [criteria.md](r-05/prototype/criteria.md) 与 7/7 正反例本地测试，并提交门禁停止记录 [V2-cli-r05-gated/record.md](r-05/prototype/orca/runs/V2-cli-r05-gated/record.md)（按当时严格判据停止于发前，未消耗真实 V2 调用）。
 
 ### r-04 交付（历史）
 
@@ -156,7 +173,7 @@ B、C 的核心验收要求双方都绑定到本项目唯一 Orca 工作区。�
 
 | 入口 | 已知线索与待核实项 |
 | --- | --- |
-| Codex | Orca 列出 `codex` 和 GPT-6.3-Astra low。相邻项目 `P-004__codex-swtich` 维护两个使用独立 Profile 的原生 Codex 启动入口。Orca 终端可用 `env -u CODEX_HOME codex-glm`。第四轮原入口曾显示 `glm-5.4 low`，单传模型参数也可能保留 low，须核对实际强度。项目默认值不代表已改全局配置。DS Profile 为 `deepseek-flash high`，后者具体版本待确认。终端能启动，并不证明 Chat 可选同一配置。 |
+| Codex | Orca 列出 `codex` 和 GPT-6.3-Astra low。r-06 实测观察到裸跑 `exec codex` 当前默认启动为 `GPT-6.3-Astra medium`，显式传入 `-c model_reasoning_effort="low"` 可启动为 `GPT-6.3-Astra low`。相邻项目 `P-004__codex-swtich` 维护两个使用独立 Profile 的原生 Codex 启动入口。Orca 终端可用 `env -u CODEX_HOME codex-glm`。第四轮原入口曾显示 `glm-5.4 low`，单传模型参数也可能保留 low，须核对实际强度。项目默认值不代表已改全局配置。DS Profile 为 `deepseek-flash high`，后者具体版本待确认。终端能启动，并不证明 Chat 可选同一配置。 |
 | DeepSeek Harness | Orca 列出 `dsh` 和 DeepSeek-V4.1-Flash low。独立核实所用入口，不能据此确认 codex-ds 的版本。 |
 | ZCode | Orca 列出 `zcode`，当前启动时不能通过 `--model` 指定模型。需核实会话内能否选择目标模型和思考强度。 |
 
