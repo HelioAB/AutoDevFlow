@@ -4,13 +4,24 @@
 
 按[共识](consensus.md)先验证调度能力，再根据调度结果和负责人试用反馈规划配置控制。两阶段各自验收。配置控制尚未验证时，可独立确认调度成功。成功使用默认配置也不能证明可以主动指定配置。
 
-### r-05 · 当前执行范围
+### r-06 · 当前执行范围（直接测流程）
 
-只验证 B 组 V2（普通 Codex → codex-glm）的自动取回。以后 codex-glm 的项目默认值为 `glm-5.3 high`，适用于发起方和 Worker。以第四轮追加复测为基线，保持受管 CLI、双方运行配置、任务模板和验收标准一致，仅调整取回机制。双方可专属预开，启动归实际操作者。
+根据负责人决定与 [r-05 调查报告](r-05/prototype/trial/report.md)，只验证 B 组 V2（普通 Codex `GPT-6.3-Astra low` → codex-glm `glm-5.3 high`）的受管 CLI 端到端流程能否自动跑通。保留 [r-01](r-01/prototype/trial/report.md)、[r-02](r-02/prototype/trial/report.md)、[r-03](r-03/prototype/trial/report.md)、[r-04](r-04/prototype/trial/report.md)、[r-05](r-05/prototype/trial/report.md) 原始结论和现场。
 
-先只读调查，再验证判据，最后复测一次。V1 不复跑。不扩测模型对比、自动启动、复用、交接、其他入口、原生直调、成本对照或配置控制。手机由负责人自行体验。下文完整阶段标准留作后续，本轮按 r-05 步骤和交付清单验收。
+- **不再强卡的 Orca 接口项**：鉴于 Orca `1.4.320` 的 `orca agent read --json` 统一对所有终端 `codex`（含 `codex-glm` 与 `codex-ds`）剥离 `clipping`、`warnings`、`tool-result.output` 和 `turnId`，且 `--limit` 上限为 `50`、任意工具输出/入参超 `1200` 字符即置 `limited=true`，**r-06 不再要求证明 `limited=true` 无害，也不再要求从 `agent read` 校验收信正文或 `turnId`**。
+- **保留的核心验收防线**：
+  1. 发前锁定项目真实路径、Git 根、唯一 Orca 工作区、双方实例/handle/pane/命令/Profile、`READY` 基线与独占空目录（无链接、核对 `inode`）。
+  2. 发起方内存生成互异 24 位十六进制 `A`、`C`，仅经 `orchestration send` 派发一次。
+  3. 等待期间忽略 `limited=true`（不因该标记提前中止），持续只读轮询同一请求。
+  4. 当 `state == "done"`、基线未变、新增 `user` 消息为 1 条且出现新 `assistant` 终答后，直接按字节核对：
+     - 终答不包含截断标记（如 `… (truncated)`），且字节严格等于 `A LF C` 或 `A LF C LF`；
+     - 独占目录仅含普通单链接 `a.txt`（无跟随链接打开），字节严格等于 `A` 或 `A LF`。
+  5. `limited` 仅作为观察值记录在报告中；若上述两项随机字节校验均匹配，即算派发、执行、取回三项通过。
+- V1 不复跑。不扩测模型对比、自动启动、复用、交接、其他入口、原生直调、成本对照或配置控制。手机由负责人自行体验。
 
-保留 [r-01](r-01/prototype/trial/report.md)、[r-02](r-02/prototype/trial/report.md)、[r-03](r-03/prototype/trial/report.md)、[r-04](r-04/prototype/trial/report.md) 原始结论和现场。
+### r-05 · 历史范围（已完成调查与门禁记录）
+
+r-05 聚焦 B 组 V2 的只读调查与严格判据原型，已完成 T-01（调查）、T-02（判据与 7/7 本地测试）和 T-03（发前门禁停止，未消耗真实调用）。详见 [r-05 报告](r-05/prototype/trial/report.md)。
 
 ## 第一阶段 · 调度能力（Scheduling）
 
@@ -43,7 +54,12 @@ B、C 的核心验收要求双方都绑定到本项目唯一 Orca 工作区。�
 - [V2 首测](r-04/prototype/orca/runs/V2-cli-3859c627/record.md) 的 `glm-5.4 low` 收信并回复，未创建文件，执行与取回失败。
 - [V2 追加复测](r-04/prototype/orca/runs/V2-cli-7bdc8bb4/record.md) 的 `glm-5.3 high` 完成写入与回复。发起方在等待消息 `msg_bd2e6ee3f9e2` 对应任务时触发 [history 断言](r-04/prototype/dispatch.py)，先于 Worker 结束。外部复查 `agent read --limit 100` 仍见 `limited=true`，能读到正确终答。标记的原因和影响范围未知，自动取回失败。
 
-### r-05 实测步骤
+### r-05 历史结果
+
+- [T-01 只读调查](r-05/prototype/investigation.md)证实：Orca `1.4.320` 的 `orca agent read --json` 内部将 `--limit` 静默钳制为默认 `40`、上限 `50`；只要任意消息或工具记录超过 `1200` 字符（或总响应体超 `512 KiB`、单条 blocks 超 `6`、metadata 超 `512`），即返回 `limited=true`，且不暴露 `clipping`、`warnings`、`tool-result.output` 与 `turnId`。该限制适用于所有终端 `codex` CLI（含 `codex-glm` 与 `codex-ds`；V1 通过仅因当次未触发裁剪阈值）。
+- [T-02 判据原型](r-05/prototype/criteria.md)（7/7 本地测试通过）与 [T-03 门禁记录](r-05/prototype/orca/runs/V2-cli-r05-gated/record.md)按当时严格判据停止于发前，未消耗真实调用。
+
+### r-05 实测步骤（历史留档，r-06 改为直接测流程）
 
 **一、只读调查。** 仅查上述相关现场、当前 Orca 接口说明及可得实现。对照默认读取与 `--limit 100`，记录来源、条目范围、状态和受限标记，区分历史条目截断、工具内容裁剪及其他可能。核查为何扩大条数后标记仍在，哪些信息可能缺失，能否确认独立轮次和完整终答。区分当时记录与事后观察，无法复原的状态写明未知。不向旧会话发消息，不重新收信或执行任务。
 

@@ -1,0 +1,36 @@
+#2     19:28:57 gemini-helium-medium in 13,547 · cache-r 0 · out 115
+#4     19:29:02 gemini-helium-medium in 2,501 · cache-r 11,334 · out 297
+#9     19:29:06 gemini-helium-medium in 7,684 · cache-r 13,836 · out 546
+#15    19:29:17 gemini-helium-medium in 4,706 · cache-r 21,518 · out 381
+#18    19:29:23 gemini-helium-medium in 4,842 · cache-r 26,222 · out 766
+#21    19:29:30 gemini-helium-medium in 2,309 · cache-r 31,062 · out 658
+#24    19:29:49 gemini-helium-medium in 4,296 · cache-r 33,369 · out 602
+#26    19:29:59 gemini-helium-medium in 2,389 · cache-r 37,663 · out 363
+#28    19:30:08 gemini-helium-medium in 4,371 · cache-r 40,050 · out 233
+#30    19:30:13 gemini-helium-medium in 3,538 · cache-r 42,372 · out 240
+#32    19:30:18 gemini-helium-medium in 2,534 · cache-r 44,655 · out 401
+#34    19:30:23 gemini-helium-medium in 3,796 · cache-r 47,187 · out 303
+#36    19:30:28 gemini-helium-medium in 3,121 · cache-r 48,934 · out 1,206
+#38    19:30:38 gemini-helium-medium in 3,841 · cache-r 52,053 · out 4,157
+#41    19:30:59 gemini-helium-medium in 4,200 · cache-r 55,892 · out 11,644
+#45    19:31:44 gemini-helium-medium in 11,709 · cache-r 60,090 · out 89
+#47    19:31:49 gemini-helium-medium in 2,712 · cache-r 69,750 · out 115
+#49    19:31:53 gemini-helium-medium in 2,418 · cache-r 71,889 · out 243
+#51    19:31:58 gemini-helium-medium in 2,374 · cache-r 72,258 · out 80
+#53    19:32:02 gemini-helium-medium in 2,847 · cache-r 72,583 · out 237
+#55    19:32:08 gemini-helium-medium in 2,367 · cache-r 73,381 · out 80
+#57    19:32:13 gemini-helium-medium in 2,438 · cache-r 73,699 · out 998
+#60    19:32:22 gemini-helium-medium in 3,363 · cache-r 74,088 · out 2,649
+#63    19:32:36 gemini-helium-medium in 2,694 · cache-r 77,449 · out 289
+#66    19:32:43 gemini-helium-medium in 2,246 · cache-r 78,780 · out 1,118
+#69    19:37:01 gemini-helium-medium in 3,245 · cache-r 78,977 · out 967
+#72    19:38:28 gemini-helium-medium in 2,201 · cache-r 81,068 · out 509
+#74    19:38:36 gemini-helium-medium in 2,716 · cache-r 83,190 · out 626
+#77    19:41:11 gemini-helium-medium in 2,775 · cache-r 83,857 · out 1,036
+#80    19:42:08 gemini-helium-medium in 3,167 · cache-r 84,583 · out 734
+#83    19:43:28 gemini-helium-medium in 2,678 · cache-r 85,904 · out 1,018
+#86    19:45:43 gemini-helium-medium in 3,155 · cache-r 86,533 · out 155
+#88    19:45:49 gemini-helium-medium in 2,205 · cache-r 89,089 · out 2,798
+#91    19:46:04 gemini-helium-medium in 2,940 · cache-r 91,292 · out 503
+
+total: 34 msgs · input 128k · cache-read 2.0M · cache-create 0 · output 36k
