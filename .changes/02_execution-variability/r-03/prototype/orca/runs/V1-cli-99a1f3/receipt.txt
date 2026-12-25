@@ -1,0 +1,4 @@
+W bf24deb0-a772-451a-8623-85391df2a67f::/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow
+GLM term_dcb9667b-34c0-4a4c-aea3-c749bad78f6f c6322c0b-d982-42ec-832a-6a70d8a72304 01a2aca0-6297-7fb3-929a-ed5bfff4cd28 glm-5.4 low
+DS term_6d3448c9-5c95-4607-a799-ca1c28befd97 b48f8c52-3bbd-4cab-9af0-0a7da3292bcc 01a2aca0-62ab-7763-be9b-c8b64e2ced25 deepseek-flash high 版本未知
+agent launch --surface chat --agent codex-glm / codex-ds → invalid_argument Unknown TUI agent（分别拒绝）

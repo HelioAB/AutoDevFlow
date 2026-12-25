@@ -1,0 +1,3 @@
+W bf24deb0-a772-451a-8623-85391df2a67f::/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow
+ZCode term_68e93b46-0bc6-4a08-91a1-d3afe29e97ee 305113a9-2626-4c58-97f5-d8cdb1f934a3:50ad458e-b243-49a4-b90f-7d7433f01b23 operation 1798192509134-4474beea74b640dfa58b13698d7954f1
+dsh term_b2b67d67-c210-40f5-8ca6-598273dea14c operation 1798192551188-a30d7425809e422882bd6de608e2a69b terminal read --screen: zsh: command not found: dsh-tui

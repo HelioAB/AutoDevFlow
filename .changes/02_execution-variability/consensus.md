@@ -1,28 +1,28 @@
 # AutoDevFlow 执行端可变性验证共识
 
-2026-12-25 根据前两轮实测与 r-03 调度目标更新。具体判据见[规格](spec.md)。
+2026-12-25 根据前三轮实测和负责人决定更新。具体判据见[规格](spec.md)。
 
 ## 先验证调度，再验证配置控制
 
-核心问题是负责人能否在 Orca 中看到并接手双方的工作，让一个受管 Agent 通过 Orca 给另一个受管 Agent 派活、等待和取回结果。优先验证 Orca 管理的 CLI 和 Chat。原生 CLI 直调保留为成本对照和备用路径，独立记录。
+r-04 只验证首选方案的 Orca 自动派发与取回。双方统一使用 Orca 管理的 Codex CLI。发起方要能自行把任务交给指定会话，等待该任务结束，取回并核对结果。手机端交互由负责人自行体验，不安排工程验证，也不作为本轮通过条件。
 
 先找出能够可靠派活、取回结果和交接工作的路径，再研究怎样指定这些路径的运行配置。两阶段独立验收，分别保留工程结论与负责人反馈。
 
 1. **调度能力（Scheduling）**。在确认目标执行端和会话归属后，使用当前可用配置。分别验证自动启动、主动派发、抵达与执行、完成与取回、会话复用、干净交接。某一步受阻，保留此前已取得的证据。
 2. **配置控制能力（Configuration Control）**。调度验证结束并取得试用反馈后，依据可用路径和实际需求规划。分别核实双方能否选择 Harness、模型、思考强度和 CLI 或 Chat，以及选择能否生效、复用和延续到新会话。允许专门验证单项配置。
 
-角色只定义职责。优先争取在 Codex Harness 中使用 GLM 和 DeepSeek。项目负责人已有研究支持其对相同模型下 Codex 效果和 Token 效率的判断，且更熟悉 Codex 的交互，本轮不重复论证。ZCode 和 DeepSeek Harness 也要验证，原生 Harness 跑通后仍需查清 Codex 接入边界。桌面使用偏好 CLI，Chat 为以后移动端使用保留选择。
+角色只定义职责。首选在同一 Codex Harness 中使用 GPT、GLM 和 DeepSeek。负责人熟悉 Codex 的交互，已有研究支持其对效果和 Token 效率的判断，本轮不重复论证。
 
 ## 调度配对
 
 | 编号 | Orchestrator | Worker |
 |---|---|---|
-| V1 | codex-glm | codex-ds |
 | V2 | Codex | codex-glm |
-| V3 | DeepSeek Harness | ZCode |
-| V4 | ZCode | DeepSeek Harness |
+| V1 | codex-glm | codex-ds |
 
-在以上配对中尽量覆盖 CLI → CLI、CLI → Chat、Chat → CLI、Chat → Chat。入口不支持时，记录限制并在同一配对内另测可用入口。仅为缺口做最少补测。其他反向配对留给负责人在真实使用中手动验证。
+先测 V2，再测 V1，分别判定。允许从专属预开会话开始。自动启动、会话复用、干净交接仍保留为完整调度能力，暂不扩测。无需穷举 CLI 与 Chat 组合。原生 CLI 和 Chat 的历史结果仅供参考。
+
+ZCode 和 DeepSeek Harness 分别是 codex-glm 和 codex-ds 的备选。暂停 V3、V4。遇阻先排查 Orca 接入、身份关联和投递机制。只有确认首选端无法满足必要能力后，才另行评估对应备选。首选端满足需求时无需验证备选。
 
 调度阶段只记录观察到的模型和思考强度。版本不明、强度不同或不能指定参数时，只要目标 Harness、所需 Profile、工作区和会话归属明确，就可继续。目标错配、归属不清或意外回退时暂停相应路径。具体模型和强度偏好留在规格的第二阶段。
 
@@ -30,9 +30,9 @@
 
 [可行性原型 P06](../01_feasibility-verification/r1/prototype/README.md) 已通过真人验收，覆盖外部程序驱动的固定 Codex Chat 流程。[本 Change 第一轮报告](r-01/prototype/trial/report.md) 进一步证明 Codex CLI 能主动调度 codex-glm CLI，完成两次写入、同会话复用和新会话交接。
 
-[第二轮报告](r-02/prototype/trial/report.md) 中，V1 已有 GLM 主动调用 DS 的记录，但越界写临时文件后中止。V3、V4 的 dsh headless 在 deepseek-official 路由缺凭据，V4 已发出请求。这个错误仅适用于当时使用的入口。负责人在 Orca 内能使用 DeepSeek Harness 和 ZCode，下一轮从这些可用入口核实自动交互能力。保留前两轮工单、报告及现场，历史勾选按当时口径理解。
+[第二轮](r-02/prototype/trial/report.md) 中，V1 原生调用已执行，发起方越界写临时文件后中止。V3、V4 的凭据错误只适用于当时的 headless 入口。
 
-[r-03](r-03/tickets/INDEX.md) 继续第一阶段，先验证 Orca 管理下的六项能力，再对照原生 CLI、Orca CLI 和 Orca Chat。尽量固定双方 Harness、模型、强度、项目和任务，比较发起方与执行方的 Token、费用、耗时和成功情况。配置或计量口径不同须说明限制。此次关注调度方式带来的差异，不重做跨模型或跨 Harness 排名。配置控制继续暂缓。
+[第三轮](r-03/prototype/trial/report.md) 中，两种 Profile 均已在 Orca 终端启动，能看到原生线程 ID，但预检时 Orca 会话 ID 为空。尚未证明受管双方可以自动交互。r-04 先查终端注册和身份关联，再验证正式任务。保留前三轮现场与原判定。只随测记录可得用量，暂缓正式成本对照及配置控制。
 
 ## 证据要求
 

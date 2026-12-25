@@ -1,0 +1,40 @@
+[
+  {
+    "thread": "01a2aca2-ba47-78f2-8759-7c7efde12d70",
+    "turn": "01a2aca2-bbdc-7001-b2c9-10cf72def492",
+    "provider": "openai",
+    "model": "gpt-6.3-astra",
+    "responses": 14,
+    "usage": {
+      "input_tokens": 247221,
+      "cached_input_tokens": 233168,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 1228,
+      "reasoning_output_tokens": 8,
+      "total_tokens": 248449
+    },
+    "times": [
+      "2026-12-25T09:57:55.819Z",
+      "2026-12-25T09:58:55.972Z"
+    ]
+  },
+  {
+    "thread": "01a2aca3-2763-7ca1-846c-4eebacf88e4b",
+    "turn": "01a2aca3-58db-7412-8f0f-d10860c4af95",
+    "provider": "openai",
+    "model": "gpt-6.3-astra",
+    "responses": 2,
+    "usage": {
+      "input_tokens": 28500,
+      "cached_input_tokens": 22101,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 141,
+      "reasoning_output_tokens": 0,
+      "total_tokens": 28641
+    },
+    "times": [
+      "2026-12-25T09:58:36.030Z",
+      "2026-12-25T09:58:44.405Z"
+    ]
+  }
+]

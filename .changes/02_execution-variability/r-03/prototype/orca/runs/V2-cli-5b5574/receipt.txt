@@ -1,0 +1,4 @@
+W bf24deb0-a772-451a-8623-85391df2a67f::/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow
+Chat 16919608-84b9-49b9-b493-e138de992ebe operation 1798192551264-42d0071750d0433891f095b5e50daa57 lastTurn=null
+CLI term_f1de6cb8-6598-41eb-9175-77e55959124b 1f59628c-23d4-4ef9-ad2c-93fb3d003ed2 native 01a2aca1-da85-7c42-8016-ab2ccf7c6310 orcaSessionId=null
+GLM Chat invalid_argument Unknown TUI agent
