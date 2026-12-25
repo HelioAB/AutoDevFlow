@@ -10,7 +10,7 @@ id: T-04
 核实项目真实路径、Git 根、唯一 Orca 工作区及专属发起终端。由 DS 自身进程树主动派发。发前能锁定 GLM 配置且启动接口可用时优先携带 --prompt 创建全新 Worker。否则预先核实独占受管 Worker，必要时仅用无任务 READY 注册，随后 orchestration send 一次，由 Worker 自行查信。两路均记录实际 Profile、模型、强度、路由及会话。发后超时只续查原请求，不切换、不重发。
 发起方内存生成互异的 12 字节随机值 A、C，各编码为 24 个小写十六进制字符。Worker 仅在核实 inode 的空目录独占创建 a.txt 写 A，终答为 A、LF、C。文件与终答末尾各可有一个 LF。禁止另存代号。
 
-V5 仅用 codex-ds（DeepSeek-V4.1-Flash high）发起、codex-glm（GLM-5.3 high）接收。禁止 GPT-6.3-Astra 参与或回退。旧现场只读，证据脱敏，不改全局配置、账户或权限。配置、归属或授权不明时暂停受影响操作，报告复现步骤、影响及恢复条件。
+V5 仅用 codex-ds（`deepseek-flash`，强度 `high`，用户已确认对应 DeepSeek-V4.1-Flash）发起、codex-glm（GLM-5.3 high）接收。禁止 GPT-6.3-Astra 参与或回退。旧现场只读，证据脱敏，不改全局配置、账户或权限。配置、归属或授权不明时暂停受影响操作，报告复现步骤、影响及恢复条件。
 
 ## Acceptance criteria
 

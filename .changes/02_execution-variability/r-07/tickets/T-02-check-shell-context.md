@@ -9,7 +9,7 @@ id: T-02
 只写 r-07/research/bang/。先读 research/profiles.md 和本机 Codex、Orca 说明。仅在配置已核实的独占 GLM 测试会话中通过受支持的自身交互入口试验 ! 加无副作用命令。需人工操作时交负责人亲试。用随机标记观察显示、上下文和自动推理，先记录无人输入时的行为，再按需询问标记，禁止在追问中泄露答案。
 只有能自动执行后续任务且 Orca 支持替换原通知时，才用独占测试邮件验证 ! 查信。由 V5 发起方发送，目标自身消费。禁止代领、向其他 Agent 模拟输入、重复通知或操作旧邮箱。
 
-V5 仅用 codex-ds（DeepSeek-V4.1-Flash high）发起、codex-glm（GLM-5.3 high）接收。禁止 GPT-6.3-Astra 参与或回退。旧现场只读，证据脱敏，不改全局配置、账户或权限。配置、归属或授权不明时暂停受影响操作，报告复现步骤、影响及恢复条件。
+V5 仅用 codex-ds（`deepseek-flash`，强度 `high`，用户已确认对应 DeepSeek-V4.1-Flash）发起、codex-glm（GLM-5.3 high）接收。禁止 GPT-6.3-Astra 参与或回退。旧现场只读，证据脱敏，不改全局配置、账户或权限。配置、归属或授权不明时暂停受影响操作，报告复现步骤、影响及恢复条件。
 
 ## Acceptance criteria
 

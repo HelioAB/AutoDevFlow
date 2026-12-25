@@ -10,7 +10,7 @@
 
 r-01 的 A 组六项与 r-04、r-06 的 B 组三项支持进入第二阶段。分路径保留证据，不拼成受管六项通过。取消单独补测 V2，自动启动、会话复用和干净交接随实际需求补证。历史步骤仅供复核，不授权重跑旧配对。
 
-- [ ] **T-01 配置** 核实唯一默认配对 V5。发起方为 codex-ds（DeepSeek-V4.1-Flash high），接收方为 codex-glm（GLM-5.3 high）。核实 Profile、路由、模型映射、强度与启动方法，区分主动指定和默认匹配。禁止 GPT-6.3-Astra 担任任一方或作为回退。
+- [ ] **T-01 配置** 核实唯一默认配对 V5。发起方为 codex-ds（`deepseek-flash`，强度 `high`，用户已确认对应 DeepSeek-V4.1-Flash），接收方为 codex-glm（GLM-5.3 high）。核实 Profile、路由、模型 ID、强度与启动方法，区分主动指定和默认匹配。禁止 GPT-6.3-Astra 担任任一方或作为回退。
 - [ ] **T-02 查信优化** 先用无副作用命令核实 Codex `!` 是否直接执行、输出进入上下文、自动触发推理及失败和截断行为。条件满足再验证 Orca 支持的通知集成、一次消费与结果关联。禁止代领邮件、模拟输入其他 Agent 或叠加通知。
 - [ ] **T-03 新会话** 核实 `agent launch --prompt` 对目标 Profile、模型、强度、终端及首条正文的支持。记录是否需要 READY 或查信，检查初始历史、启动回执及结果归属。真实首投与 T-04 合并。仅有干净初始历史不足以证明交接。
 - [ ] **T-04 真实调度** 优先由发起方通过已确认配置的启动入口携带首次任务。若发前已知该优化不可用，使用已核实的受管终端和默认 Orca 邮箱，由 Worker 自行查信。先选定路径，再单次派发。发后不切换、不补发。沿用 r-06 随机 A/C、独占文件与终答字节判据。记录 `limited=true`，拒绝两种截断标记，独立复核产物。
@@ -110,7 +110,7 @@ B、C 的核心验收要求双方都绑定到本项目唯一 Orca 工作区。�
 
 ### 继续与暂停条件
 
-- V5 启动前须确认 Profile、模型版本、强度与路由，启动后复核实际配置。仅见 `deepseek-flash high` 不足以确认 V4.1。若无法在携带任务启动前锁定配置，停用该优化。默认邮箱也无法保证配置时停止真实调用。
+- V5 启动前须确认 Profile、模型版本、强度与路由，启动后复核实际配置。codex-ds 按用户确认的映射验收，核对模型 ID 为 `deepseek-flash`、强度为 `high` 即可满足模型和强度要求。无需再验证版本映射，不得为此读取钥匙串或调用模型列表接口。若无法在携带任务启动前锁定配置，停用该优化。默认邮箱也无法保证配置时停止真实调用。
 - 发前复核项目真实路径、工作区、目标 Harness、所需 Profile 和会话归属。目标失效、重名、归属不清、意外回退或产物冲突时暂停该路径，保留现场。不能以放宽配置要求为由改投其他执行端。
 - 入口受阻时记录限制，不改投其他入口或 Harness。超时只续等原请求，归属不明时不重发。确认终止后方可另建现场重试。
 
@@ -153,7 +153,7 @@ B、C 的核心验收要求双方都绑定到本项目唯一 Orca 工作区。�
 根据第一阶段结果选择有实际需求的路径。分别核实 Orchestrator 和 Worker，允许单独验证某一项。区分启动参数、独立 Profile、会话内选择及仅能沿用默认值的情况。
 
 - [ ] **Harness** 能否按要求选择执行端及指定 Profile，并确认实际身份。
-- [ ] **模型** 能否选择具体模型和版本。别名或其他 Harness 的模型列表不能独立证明版本。
+- [ ] **模型** 能否选择具体模型和版本。未经确认的别名或其他 Harness 的模型列表不能独立证明版本。
 - [ ] **思考强度** 能否选择目标强度并核实实际值。
 - [ ] **交互方式** 能否明确选择 CLI 或 Chat，识别拒绝和回退。
 - [ ] **配置生效** 对照明确的选择操作与运行时证据，区分可见选项、默认匹配和主动控制。启动参数受限时另查会话内选择能力。
@@ -178,8 +178,8 @@ B、C 的核心验收要求双方都绑定到本项目唯一 Orca 工作区。�
 
 | 入口 | 已知线索与待核实项 |
 | --- | --- |
-| Codex | Orca 列出 `codex` 和 GPT-6.3-Astra low。r-06 实测观察到裸跑 `exec codex` 当前默认启动为 `GPT-6.3-Astra medium`，显式传入 `-c model_reasoning_effort="low"` 可启动为 `GPT-6.3-Astra low`。相邻项目 `P-004__codex-swtich` 维护两个使用独立 Profile 的原生 Codex 启动入口。Orca 终端可用 `env -u CODEX_HOME codex-glm`。第四轮原入口曾显示 `glm-5.4 low`，单传模型参数也可能保留 low，须核对实际强度。项目默认值不代表已改全局配置。DS Profile 为 `deepseek-flash high`，后者具体版本待确认。终端能启动，并不证明 Chat 可选同一配置。 |
-| DeepSeek Harness | Orca 列出 `dsh` 和 DeepSeek-V4.1-Flash low。独立核实所用入口，不能据此确认 codex-ds 的版本。 |
+| Codex | Orca 列出 `codex` 和 GPT-6.3-Astra low。r-06 实测观察到裸跑 `exec codex` 当前默认启动为 `GPT-6.3-Astra medium`，显式传入 `-c model_reasoning_effort="low"` 可启动为 `GPT-6.3-Astra low`。相邻项目 `P-004__codex-swtich` 维护两个使用独立 Profile 的原生 Codex 启动入口。Orca 终端可用 `env -u CODEX_HOME codex-glm`。第四轮原入口曾显示 `glm-5.4 low`，单传模型参数也可能保留 low，须核对实际强度。项目默认值不代表已改全局配置。DS Profile 为 `deepseek-flash high`，用户已确认该模型为 DeepSeek-V4.1-Flash。终端能启动，并不证明 Chat 可选同一配置。 |
+| DeepSeek Harness | Orca 列出 `dsh` 和 DeepSeek-V4.1-Flash low。独立核实该入口及其强度。 |
 | ZCode | Orca 列出 `zcode`，当前启动时不能通过 `--model` 指定模型。需核实会话内能否选择目标模型和思考强度。 |
 
 Orca 的 `agent send` 仅接受 Chat。终端可调查 `orchestration send` 和 `agent read`。各入口可采用不同回执，均须独立核实任务归属与产物。R1 Chat 通过会话、唯一请求、所属轮次、成功状态和完整历史核对任务。r-07 按实际投递方式关联回执和任务。
