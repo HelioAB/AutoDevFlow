@@ -1,14 +1,16 @@
 """r-09 low-cost config-continuity probe for managed codex-ds / codex-glm.
 
-Creates one exclusive Orca terminal per invocation via the managed profile
-entry with *no* caller -m/-c overrides, verifies identity/config before every
-send, sends one READY registration and one independent follow-up turn in the
-same process/session, and writes a JSONL record under orca/runs/<run>/record.md.
+Creates one exclusive Orca terminal per attempt via the managed profile entry,
+uses one shared execution plan for preflight, startup, per-turn verification and
+the JSONL record, automatically corrects a reasoning-effort-only mismatch,
+sends READY and one independent recall turn in the same process/session, and
+writes a sanitized JSONL record under orca/runs/<run>/record.md.
 No credentials, keychain calls, environment dumps or model-list APIs are used.
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 from pathlib import Path
@@ -24,8 +26,10 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 import continuity as c
 
-ORCA = shutil.which('orca') or '/opt/homebrew/bin/orca'
-P004 = Path.home() / 'MyWorkspace/01__Projects/P-004__codex-swtich'
+HOME = Path.home()
+CODEX_HOME = HOME / '.codex'
+ORCA = os.environ.get('ORCA_CLI_COMMAND') or shutil.which('orca') or '/opt/homebrew/bin/orca'
+P004 = HOME / 'MyWorkspace/01__Projects/P-004__codex-swtich'
 
 
 def require(cond, reason):
@@ -108,6 +112,33 @@ def ps_command(pid):
     return p.stdout.strip() if p.returncode == 0 else ''
 
 
+def ps_ppid(pid):
+    p = subprocess.run(['ps', '-p', str(pid), '-o', 'ppid='], capture_output=True, text=True)
+    if p.returncode != 0:
+        return 0
+    try:
+        return int(p.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def pid_descends_from(pid, ancestor):
+    try:
+        ancestor = int(ancestor)
+    except (TypeError, ValueError):
+        return False
+    if not ancestor or not pid:
+        return False
+    cur = int(pid)
+    seen = set()
+    while cur and cur not in seen:
+        if cur == ancestor:
+            return True
+        seen.add(cur)
+        cur = ps_ppid(cur)
+    return False
+
+
 def ancestor_codex():
     pid = os.getpid()
     seen = set()
@@ -121,28 +152,48 @@ def ancestor_codex():
                 parsed = None
             if parsed and Path(cmd.split()[0]).name == 'codex':
                 return pid, cmd, parsed
-        out = subprocess.check_output(['ps', '-p', str(pid), '-o', 'ppid='], text=True).strip()
-        pid = int(out) if out else 0
+        cur = ps_ppid(pid)
+        pid = cur if cur != pid else 0
     return None
 
 
-def native_path(uid):
-    hits = sorted((c.HOME_CODEX / 'sessions').glob('**/rollout-*-' + uid + '.jsonl'))
+def native_candidates(uid):
+    base = Path(CODEX_HOME) / 'sessions'
+    if not base.is_dir():
+        return []
+    hits = set()
+    for pat in ('**/rollout-*-' + uid + '.jsonl', '**/*' + uid + '*.jsonl'):
+        hits.update(base.glob(pat))
+    return sorted(hits)
+
+
+def native_path(uid, allow_missing=False):
+    hits = native_candidates(uid)
+    require(len(hits) <= 1, 'native rollout lookup not unique')
     if not hits:
-        hits = sorted((c.HOME_CODEX / 'sessions').glob('**/*' + uid + '*.jsonl'))
-    require(len(hits) == 1, 'native rollout lookup not unique')
-    return hits[0]
+        if allow_missing:
+            return None
+        raise c.Stop('native rollout missing')
+    path = hits[0]
+    require(not path.is_symlink() and path.is_file(), 'native rollout path invalid')
+    return path
 
 
 def read_rows(path, strict=True):
     rows = []
     try:
-        with Path(path).open() as f:
-            for line in f:
-                if not line.strip():
-                    continue
+        text = Path(path).read_text()
+    except FileNotFoundError:
+        if strict:
+            raise c.Stop('native rollout unreadable')
+        return None
+    except OSError:
+        raise c.Stop('native rollout unreadable')
+    try:
+        for line in text.splitlines():
+            if line.strip():
                 rows.append(json.loads(line))
-    except (json.JSONDecodeError, FileNotFoundError):
+    except json.JSONDecodeError:
         if strict:
             raise c.Stop('native rollout unreadable')
         return None
@@ -150,26 +201,29 @@ def read_rows(path, strict=True):
 
 
 def turn_counts(rows):
-    started = sum(1 for r in rows if r.get('type') == 'event_msg'
-                  and (r.get('payload') or {}).get('type') == 'task_started')
-    done = sum(1 for r in rows if r.get('type') == 'event_msg'
-               and (r.get('payload') or {}).get('type') == 'task_complete')
-    return started, done
+    return c.turn_counts(rows)
 
 
-def find_new_pid(before_pids, profile):
-    target = c.TARGETS[profile]
-    found = []
-    for pid in sorted(all_codex_pids() - set(before_pids)):
+def find_new_pid(before_pids, plan, receipt):
+    descendants = []
+    for pid in sorted(set(all_codex_pids()) - set(before_pids)):
         cmd = ps_command(pid)
+        if not cmd:
+            continue
         try:
             parsed = c.parse_process_command(cmd)
         except c.Stop:
             continue
-        if parsed['profile'] == profile and parsed['model'] == target['model']:
-            found.append((pid, cmd))
-    require(len(found) <= 1, 'multiple new codex targets')
-    return found[0] if found else None
+        if pid_descends_from(pid, receipt.get('processId')):
+            descendants.append((pid, cmd, parsed))
+    require(len(descendants) <= 1, 'multiple new Codex targets bound to terminal')
+    if not descendants:
+        return None
+    pid, cmd, parsed = descendants[0]
+    require(parsed['profile'] == plan['profile']
+            and parsed['model'] == plan['expectedValues']['model'],
+            'process profile/model drift')
+    return pid, cmd
 
 
 def agent_place(wid, sid, pane):
@@ -182,99 +236,278 @@ def agent_place(wid, sid, pane):
     return p
 
 
-def build_identity(wid, handle, pid, profile, label, cfg, expect_turns, native_required=True):
+def wrapper_path(profile):
+    return Path(HOME) / '.local/bin' / ('codex-' + profile)
+
+
+def validate_wrapper(profile):
+    entry = wrapper_path(profile)
+    require(not entry.is_symlink() and entry.is_file() and os.access(entry, os.X_OK),
+            profile + ': managed wrapper missing/invalid')
+    try:
+        lines = entry.read_text().strip().splitlines()
+    except OSError:
+        raise c.Stop(profile + ': managed wrapper unreadable')
+    require(len(lines) == 2 and lines[0] == '#!/bin/sh', profile + ': wrapper type drift')
+    parts = shlex.split(lines[1])
+    main = Path(P004) / 'cli/main.mjs'
+    require(len(parts) == 5 and parts[0] == 'exec'
+            and Path(parts[1]).name == 'node' and os.access(parts[1], os.X_OK)
+            and Path(parts[2]).resolve() == main.resolve()
+            and parts[3:] == [profile, '$@'], profile + ': wrapper target drift')
+    return {'ok': True, 'path': str(entry), 'sha256': c.sha256_file(entry),
+            'main': str(main)}
+
+
+def launcher_snapshot():
+    repo = Path(P004)
+    main = repo / 'cli/main.mjs'
+    args = repo / 'cli/args.mjs'
+    require(main.is_file() and args.is_file(), 'managed launcher files missing')
+    wrappers = {}
+    for p in ('ds', 'glm'):
+        try:
+            wrappers[p] = validate_wrapper(p)
+        except c.Stop as exc:
+            wrappers[p] = {'ok': False, 'error': str(exc)}
+    return {
+        'repo': str(repo),
+        'commit': git_rev(repo),
+        'mainSha256': c.sha256_file(main),
+        'argsSha256': c.sha256_file(args),
+        'wrappers': wrappers,
+    }
+
+
+def build_identity(wid, handle, pid, plan, label, receipt, expect_turns,
+                   native_required=True):
+    """Bind one live target PID/session/process to the creation receipt."""
+    profile = plan['profile']
+    target = plan['target']
     inv = inventory(wid, label)
     t = api('terminal', 'show', '--terminal', handle)['terminal']
     pane = str(t.get('tabId')) + ':' + str(t.get('leafId'))
-    require(handle in inv['handles'] and t.get('handle') == handle
-            and t.get('worktreeId') == wid and t.get('incarnationId')
-            and inv['labels'] == [t.get('tabId')] and t.get('connected') is True
+    require(t.get('handle') == handle and handle in inv['handles']
+            and inv['handles'].count(handle) == 1,
+            'terminal handle not unique')
+    require(t.get('worktreeId') == wid
+            and t.get('incarnationId') == receipt.get('incarnationId')
+            and t.get('tabId') == receipt.get('tabId')
+            and t.get('leafId') == receipt.get('leafId')
+            and pane == receipt.get('paneKey')
+            and inv['labels'] == [receipt.get('tabId')]
+            and t.get('connected') is True
             and t.get('agentIdentity') == 'codex'
-            and os.path.realpath(t.get('worktreePath') or '') == str(c.ROOT), 'terminal identity drift')
+            and os.path.realpath(t.get('worktreePath') or '') == os.path.realpath(str(c.ROOT)),
+            'terminal identity drift')
+    require(pid_descends_from(pid, receipt.get('processId')),
+            'target Codex PID not bound to terminal')
+    cmd = ps_command(pid)
+    require(bool(cmd), 'target process missing')
+    parsed_proc = c.parse_process_command(cmd)
+    require(parsed_proc['profile'] == profile
+            and parsed_proc['model'] == plan['expectedValues']['model'],
+            'process profile/model drift')
+
     preview = t.get('preview') or ''
-    target = c.TARGETS[profile]
-    require(f"{target['model']} {target['effort']}" in preview
-            and 'gpt' not in preview.lower(), 'TUI config drift')
+    effort_drifts = []
+    try:
+        c.validate_tui_effort(profile, preview)
+    except c.EffortDrift as exc:
+        effort_drifts.append(exc)
     ids = c.UUID_RE.findall(preview)
     require(bool(ids), 'TUI missing native session id')
-    native_id = ids[-1]
-    cmd = ps_command(pid)
-    parsed = c.parse_process_command(cmd)
-    require(parsed['profile'] == profile and parsed['model'] == target['model'],
-            'process profile/model drift')
+    require(len(set(ids)) == 1, 'TUI native session id ambiguous')
+    native_id = ids[0]
+
     final_args = shlex.split(cmd)[1:]
-    path = None
-    rows = []
     try:
-        path = native_path(native_id)
-        rows = read_rows(path)
-    except c.Stop:
-        if native_required:
-            raise
-    sid = inv['sessions'].get(pane)
+        c.classify_sources(final_args, plan['callerArgs'], plan=plan)
+    except c.EffortDrift as exc:
+        effort_drifts.append(exc)
+
+    path = native_path(native_id, allow_missing=not native_required)
+    rows = []
+    meta = {}
+    observed = None
+    if path is not None:
+        rows = read_rows(path, strict=True)
+        if rows:
+            observed = c.native_observed(rows)
+            meta = observed['session_meta']
+            require(meta.get('id') == native_id, 'native session id mismatch')
+            require(c.turn_counts(rows) == (expect_turns, expect_turns),
+                    'native in-flight or turn count mismatch')
+            observed['tui'] = preview
+            try:
+                c.evaluate(profile, None, observed, final_args,
+                           plan['callerArgs'], plan=plan,
+                           require_turns=bool(expect_turns))
+            except c.EffortDrift as exc:
+                effort_drifts.append(exc)
+            if expect_turns:
+                require(len(c.turns_from_rows(rows)) == expect_turns,
+                        'native turn count mismatch')
+        else:
+            require(expect_turns == 0, 'native rollout empty after turn')
+    else:
+        require(expect_turns == 0, 'native rollout missing after turn')
+
+    identity = {
+        'handle': receipt['handle'],
+        'pid': pid,
+        'paneKey': receipt['paneKey'],
+        'tabId': receipt['tabId'],
+        'leafId': receipt['leafId'],
+        'incarnationId': receipt['incarnationId'],
+        'worktreeId': receipt['worktreeId'],
+        'receiptProcessId': receipt.get('processId'),
+        'nativeSessionId': native_id,
+        'sessionId': inv['sessions'].get(receipt['paneKey']),
+        'titleLabel': label,
+        'command': cmd,
+        'executable': parsed_proc['executable'],
+        'profile': profile,
+        'model': plan['expectedValues']['model'],
+        'effort': plan['expectedValues']['effort'],
+        'provider': plan['expectedValues']['provider'],
+        'baseUrl': plan['expectedValues']['baseUrl'],
+        'agent': t.get('agentIdentity'),
+        'harness': (meta.get('originator') if meta else None) or 'codex-tui',
+        'cliVersion': meta.get('cli_version') if meta else None,
+    }
+    sid = identity['sessionId']
     if sid:
         require(list(inv['sessions'].values()).count(sid) == 1, 'orca session not unique')
-        agent_place(wid, sid, pane)
-    identity = {
-        'handle': handle, 'pid': pid, 'sessionId': sid, 'paneKey': pane,
-        'tabId': t.get('tabId'), 'leafId': t.get('leafId'),
-        'incarnationId': t.get('incarnationId'), 'worktreeId': wid,
-        'nativeSessionId': native_id, 'titleLabel': label,
-        'command': cmd, 'profile': profile, 'model': target['model'],
-        'effort': target['effort'], 'provider': profile,
-        'baseUrl': target['baseUrl'], 'agent': t.get('agentIdentity'),
-    }
-    if path is None:
-        # Codex TUI only writes the rollout at the first turn.  Before that we
-        # still have process argv, TUI status and the TUI native UUID.
-        src = c.classify_sources(final_args, [], cfg, new_session=True)
-        ev = {'values': src['values'], 'sources': src['sources'],
-              'callerExplicit': src['callerExplicit'], 'nativePending': True}
-        return {'identity': identity, 'preview': preview, 'rows': [],
-                'nativePath': None, 'meta': {}, 'evaluation': ev}
-    observed = c.native_observed(rows)
-    observed['tui'] = preview
-    ev = c.evaluate(profile, cfg, observed, final_args, [], new_session=True,
-                    require_turns=bool(expect_turns))
+        agent_place(wid, sid, receipt['paneKey'])
+
+    if effort_drifts:
+        drift = effort_drifts[0]
+        if len(effort_drifts) > 1:
+            drift = c.EffortDrift(
+                '; '.join(d.reason for d in effort_drifts), scope=drift.scope,
+                actual=[d.summary() for d in effort_drifts], expected=target['effort'])
+        return {
+            'identity': identity, 'preview': preview, 'rows': rows,
+            'nativePath': str(path) if path else None, 'meta': meta,
+            'evaluation': None, 'effortDrift': drift,
+        }
+
+    if path is not None and rows:
+        observed = c.native_observed(rows)
+        observed['tui'] = preview
+        ev = c.evaluate(profile, None, observed, final_args, plan['callerArgs'],
+                        plan=plan, require_turns=bool(expect_turns))
+    else:
+        ev = {
+            'values': dict(plan['expectedValues']),
+            'sources': dict(plan['sources']),
+            'callerExplicit': dict(plan['callerExplicit']),
+            'actualFinalArgs': final_args,
+            'rawDefaultEffort': plan['rawDefaults']['model_reasoning_effort'],
+            'defaultDifference': plan.get('defaultDifference'),
+            'action': plan.get('action'),
+            'defaultMatched': plan.get('defaultMatched'),
+            'nativePending': True,
+        }
     return {
-        'identity': identity,
-        'preview': preview, 'rows': rows, 'nativePath': str(path),
-        'meta': observed['session_meta'], 'evaluation': ev,
+        'identity': identity, 'preview': preview, 'rows': rows,
+        'nativePath': str(path) if path else None, 'meta': meta,
+        'evaluation': ev, 'effortDrift': None,
     }
+
+
+def _profile_summary(cfg):
+    keys = ('profile', 'model', 'model_reasoning_effort', 'model_provider',
+            'provider', 'providerKeys', 'hasProfiles', 'hasTopLevelModel',
+            'configPath', 'configMtime', 'matchesTarget', 'effortMatchesTarget',
+            'structuralMatch', 'drift', 'supportedEfforts', 'catalogError')
+    out = {k: cfg.get(k) for k in keys}
+    out['provider'] = dict(cfg.get('provider') or {})
+    return out
+
+
+def _plans_report(pre):
+    report = {}
+    for p in ('ds', 'glm'):
+        plan = (pre.get('plans') or {}).get(p)
+        report[p] = {
+            'ok': plan is not None,
+            'plan': c.plan_summary(plan) if plan is not None else None,
+            'error': (pre.get('planErrors') or {}).get(p),
+        }
+    return report
+
+
+def _preflight_result(pre, selected=None):
+    report = _plans_report(pre)
+    if selected:
+        item = report.get(selected) or {'ok': False, 'error': 'unknown profile', 'plan': None}
+        if not item['ok']:
+            return 'stop', item.get('error') or 'target plan unavailable'
+        wrapper = ((pre.get('launcher') or {}).get('wrappers') or {}).get(selected) or {}
+        if not wrapper.get('ok'):
+            return 'stop', wrapper.get('error') or 'managed wrapper invalid'
+        return 'ok', None
+    for item in report.values():
+        if not item['ok']:
+            return 'stop', item.get('error') or 'target plan unavailable'
+    return 'ok', None
 
 
 def preflight(configs, require_profile=None):
     require(Path.cwd().resolve() == c.ROOT.resolve(), 'cwd is not project root')
     wid = worktree_id()
-    snaps = {'ds': c.snapshot_profile_config('ds'),
-             'glm': c.snapshot_profile_config('glm')}
+    snaps = {p: c.snapshot_profile_config(p, home=CODEX_HOME) for p in ('ds', 'glm')}
     configs.update(snaps)
+    plans = {}
+    plan_errors = {}
+    for p in ('ds', 'glm'):
+        try:
+            plans[p] = c.build_execution_plan(p, snaps[p], [])
+        except c.Stop as exc:
+            plans[p] = None
+            plan_errors[p] = str(exc)
+    launcher = launcher_snapshot()
     if require_profile:
-        require(require_profile in snaps, 'unknown target profile')
-        require(snaps[require_profile]['matchesTarget'],
-                require_profile + ': profile default drift: ' + str(snaps[require_profile]['drift']))
+        require(require_profile in plans, 'unknown target profile')
+        require(plans[require_profile] is not None,
+                plan_errors.get(require_profile, require_profile + ': plan unavailable'))
+        wr = (launcher.get('wrappers') or {}).get(require_profile) or {}
+        require(wr.get('ok') is True, wr.get('error') or 'managed wrapper invalid')
+
     anc = ancestor_codex()
     require(anc is not None, 'starter is not a codex process tree')
     pid, cmd, parsed = anc
     require(parsed['profile'] == 'ds' and parsed['model'] == c.TARGETS['ds']['model'],
             'initiator is not managed codex-ds')
+    eff = []
+    for item in parsed.get('configs') or []:
+        for key, val in item.get('values', {}).items():
+            if key == 'model_reasoning_effort':
+                eff.append(val)
+    if eff:
+        require(len(set(eff)) == 1 and eff[0] == c.TARGETS['ds']['effort'],
+                'initiator effort drift')
     h = os.environ.get('ORCA_TERMINAL_HANDLE')
     tid = os.environ.get('CODEX_THREAD_ID')
     require(h and tid, 'missing Orca/Codex identity env')
     t = api('terminal', 'show', '--terminal', h)['terminal']
     require(t.get('agentIdentity') == 'codex' and t.get('worktreeId') == wid,
             'initiator terminal identity drift')
+    preview = t.get('preview') or ''
+    ids = c.UUID_RE.findall(preview)
+    require(tid in ids, 'initiator terminal UUID drift')
+    try:
+        c.validate_tui_effort('ds', preview)
+    except c.EffortDrift as exc:
+        raise c.Stop('initiator TUI effort drift: ' + str(exc))
     return {
         'worktreeId': wid,
         'configs': snaps,
-        'launcher': {
-            'repo': str(P004), 'commit': git_rev(P004),
-            'mainSha256': c.sha256_file(P004 / 'cli/main.mjs'),
-            'argsSha256': c.sha256_file(P004 / 'cli/args.mjs'),
-            'wrappers': {n: {'path': str(Path.home() / '.local/bin' / ('codex-' + n)),
-                             'sha256': c.sha256_file(Path.home() / '.local/bin' / ('codex-' + n))}
-                         for n in ('ds', 'glm')},
-        },
+        'plans': plans,
+        'planErrors': plan_errors,
+        'launcher': launcher,
         'initiator': {
             'handle': h, 'pid': pid, 'command': cmd, 'nativeSessionId': tid,
             'profile': 'ds', 'model': c.TARGETS['ds']['model'],
@@ -285,368 +518,709 @@ def preflight(configs, require_profile=None):
 
 
 class Run:
-    def __init__(self, profile, configs, pre):
+    STARTUP_WAIT = 60
+    TURN_WAITS = (180, 240)
+    AGENT_WAIT = 30
+    SEND_WAIT_SUBMIT = 30
+    MAX_ATTEMPTS = 2
+
+    def __init__(self, profile, configs, pre, base=None, name=None, correction_hook=None):
         self.profile = profile
-        self.cfg = configs[profile]
+        self.configs = configs
         self.pre = pre
+        self.plan = (pre.get('plans') or {}).get(profile)
+        require(self.plan is not None,
+                (pre.get('planErrors') or {}).get(profile) or 'selected plan missing')
+        wrapper = ((pre.get('launcher') or {}).get('wrappers') or {}).get(profile) or {}
+        require(wrapper.get('ok') is True, wrapper.get('error') or 'managed wrapper invalid')
         self.start = time.monotonic()
         self.wall_start = time.time()
-        self.name = 'r09-' + secrets.token_hex(6)
-        self.label = self.name + '-' + profile
-        root = BASE / 'orca/runs'
-        root.mkdir(parents=True, exist_ok=True)
-        self.dir = root / self.name
-        os.mkdir(self.dir, 0o700)
-        fd = os.open(self.dir / 'record.md', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        self.fh = os.fdopen(fd, 'w', encoding='utf-8')
+        self.base = Path(base or BASE)
+        try:
+            rel = self.base.relative_to(c.ROOT)
+        except ValueError:
+            raise c.Stop('run base outside project root')
+        self.runs_rel = rel / 'orca/runs'
+        self.name = name or ('r09-' + secrets.token_hex(6))
+        self.store = c.SafeRunRecord(c.ROOT, self.runs_rel, self.name)
+        self.correction_hook = correction_hook
+        self.attempts = []
+        self.send_count = 0
+        self.corrections = 0
+        self.log('open', run=self.name, path=str(self.store.path), time=self.wall_start,
+                 cwd=str(c.ROOT), worktreeId=pre['worktreeId'], profile=profile)
 
     def log(self, event, **fields):
         row = {'event': event, 'elapsed': round(time.monotonic() - self.start, 3), **fields}
-        self.fh.write(json.dumps(row, ensure_ascii=False) + '\n')
-        self.fh.flush()
+        self.store.write(row)
         return row
 
     def close(self):
-        self.fh.close()
+        self.store.close()
 
-    def run(self):
-        pre = self.pre
-        wid = pre['worktreeId']
-        self.log('open', run=self.name, path=str(self.dir), time=self.wall_start,
-                 cwd=str(c.ROOT), worktreeId=wid, profile=self.profile)
-        self.log('baseline', orcaVersion=pre['orcaVersion'], launcher=pre['launcher'],
-                 profiles={k: {kk: v[kk] for kk in ('profile', 'model', 'model_reasoning_effort',
-                                                     'model_provider', 'provider', 'providerKeys',
-                                                     'hasProfiles', 'configPath')}
-                           for k, v in pre['configs'].items()},
-                 targets=c.TARGETS)
-        self.log('initiator', **pre['initiator'])
-        before_pids = all_codex_pids()
-        before = inventory(wid, self.label)
+    def _baseline_fields(self):
+        return {
+            'orcaVersion': self.pre['orcaVersion'],
+            'launcher': self.pre['launcher'],
+            'profiles': {k: _profile_summary(v) for k, v in self.pre['configs'].items()},
+            'targets': c.TARGETS,
+        }
+
+    def _command_for(self, plan):
+        return shlex.join(['exec', 'env', '-u', 'CODEX_HOME',
+                           str(wrapper_path(self.profile)), *plan['plannedCallerArgs']])
+
+    def _start_attempt(self, plan, attempt_no, before_pids, before_native):
+        wid = self.pre['worktreeId']
+        profile = self.profile
+        suffix = '' if attempt_no == 1 else ('-a' + str(attempt_no))
+        label = self.name + '-' + profile + suffix
+        before = inventory(wid, label)
         require(not before['labels'], 'label already in use')
         before_sessions = set(before['sessions'].values())
-        before_native = {os.environ.get('CODEX_THREAD_ID', '')}
-        self.log('before', label=self.label, inventory=before, pids=sorted(before_pids))
-        wrapper = str(Path.home() / '.local/bin' / ('codex-' + self.profile))
-        command = shlex.join(['exec', 'env', '-u', 'CODEX_HOME', wrapper])
-        caller_args = []
-        raw = api('terminal', 'create', '--worktree', 'id:' + wid, '--title', self.label,
+        self.log('before', attempt=attempt_no, label=label, inventory=before,
+                 pids=sorted(before_pids))
+        command = self._command_for(plan)
+        raw = api('terminal', 'create', '--worktree', 'id:' + wid, '--title', label,
                   '--command', command, '--keep-open')
         terminal = raw['terminal']
         pane = terminal.get('paneKey') or ''
         tab, sep, leaf = pane.partition(':')
         require(tab and sep and leaf and ':' not in leaf and terminal.get('tabId') == tab,
                 'create receipt pane')
-        receipt = {'handle': terminal.get('handle'), 'paneKey': pane,
-                   'tabId': terminal.get('tabId'), 'leafId': leaf,
-                   'incarnationId': terminal.get('incarnationId'),
-                   'worktreeId': terminal.get('worktreeId'),
-                   'processId': terminal.get('processId')}
+        receipt = {
+            'handle': terminal.get('handle'),
+            'paneKey': pane,
+            'tabId': terminal.get('tabId'),
+            'leafId': leaf,
+            'incarnationId': terminal.get('incarnationId'),
+            'worktreeId': terminal.get('worktreeId'),
+            'processId': terminal.get('processId'),
+        }
         require(str(receipt['handle'] or '').startswith('term_') and receipt['incarnationId']
-                and receipt['worktreeId'] == wid, 'create receipt identity')
-        self.log('created', receipt=receipt, command=command, callerArgs=caller_args,
-                 keepOpen=True)
+                and receipt['worktreeId'] == wid
+                and isinstance(receipt['processId'], int) and receipt['processId'] > 0,
+                'create receipt identity')
+        self.log('created', attempt=attempt_no, receipt=receipt, command=command,
+                 callerArgs=plan['callerArgs'], plannedCallerArgs=plan['plannedCallerArgs'],
+                 expectedFinalArgs=plan['expectedFinalArgs'], keepOpen=True,
+                 plan=c.plan_summary(plan))
         created = time.time()
-        target = c.TARGETS[self.profile]
         state = None
-        for _ in range(60):
+        for _ in range(self.STARTUP_WAIT):
             time.sleep(1)
-            after = inventory(wid, self.label)
+            after = inventory(wid, label)
             require(set(after['handles']) - set(before['handles']) == {receipt['handle']}
                     and after['labels'] == [receipt['tabId']], 'new target inventory drift')
-            newp = find_new_pid(before_pids, self.profile)
+            newp = find_new_pid(before_pids, plan, receipt)
             if not newp:
                 continue
             pid, cmd = newp
             t = api('terminal', 'show', '--terminal', receipt['handle'])['terminal']
-            if t.get('handle') != receipt['handle'] or t.get('incarnationId') != receipt['incarnationId']:
-                raise c.Stop('terminal drift during startup')
+            require(t.get('handle') == receipt['handle']
+                    and t.get('incarnationId') == receipt['incarnationId'],
+                    'terminal drift during startup')
             preview = t.get('preview') or ''
-            if f"{target['model']} {target['effort']}" not in preview or 'gpt' in preview.lower():
+            require('gpt' not in preview.lower(), 'TUI GPT fallback')
+            if plan['expectedValues']['model'] not in preview:
                 continue
             ids = c.UUID_RE.findall(preview)
             if not ids:
                 continue
-            native_id = ids[-1]
+            require(len(set(ids)) == 1, 'TUI native session id ambiguous')
+            native_id = ids[0]
             require(native_id not in before_native, 'native session reused')
+            path = native_path(native_id, allow_missing=True)
+            if path is not None:
+                rows0 = read_rows(path, strict=True)
+                if rows0:
+                    require(c.turn_counts(rows0) == (0, 0), 'initial history not clean')
+            try:
+                c.tui_effort(profile, preview)
+            except c.Stop:
+                continue
             sid = after['sessions'].get(receipt['paneKey'])
             if sid:
-                require(sid not in before_sessions, 'orca session reused')
-            path = None
-            try:
-                path = native_path(native_id)
-            except c.Stop:
-                path = None
-            if path is not None:
-                rows0 = read_rows(path)
-                if rows0:
-                    observed0 = c.native_observed(rows0)
-                    meta0 = observed0['session_meta']
-                    started, done = turn_counts(rows0)
-                    if started != 0 or done != 0:
-                        raise c.Stop('initial history not clean')
-                    require(meta0.get('id') == native_id and meta0.get('model_provider') == self.profile
-                            and meta0.get('source') == 'cli' and meta0.get('thread_source') == 'user'
-                            and meta0.get('originator') == 'codex-tui' and not meta0.get('forked_from_id'),
-                            'native initial identity drift')
+                require(sid not in before_sessions, 'orca session reused before first turn')
             state = {'pid': pid, 'cmd': cmd, 'native_id': native_id,
-                     'path': str(path) if path else None,
-                     'createdAt': created, 'receipt': receipt}
+                     'path': str(path) if path else None, 'createdAt': created,
+                     'receipt': receipt, 'sessionId': sid}
             break
         require(state is not None, 'startup timeout; original terminal preserved')
-        built = build_identity(wid, receipt['handle'], state['pid'], self.profile,
-                               self.label, self.cfg, expect_turns=False, native_required=False)
-        state['identity'] = built['identity']
-        state['rows'] = built['rows']
-        state['eval'] = built['evaluation']
-        state['nativePath'] = built['nativePath']
-        m = built['meta']
-        self.log('initial', identity=built['identity'],
-                 nativeMeta={k: m.get(k) for k in (
-                     'id', 'model_provider', 'cwd', 'source', 'cli_version', 'originator',
-                     'thread_source', 'timestamp', 'forked_from_id')} if m else None,
-                 initialHistory={'turns': 0, 'taskStarted': 0, 'forked': False,
-                                 'nativeRolloutBeforeFirstTurn': built['nativePath'] is not None,
-                                 'nativeBornAt': m.get('timestamp') if m else None,
-                                 'nativeSessionIdFromTui': built['identity']['nativeSessionId'],
-                                 'orcaSessionId': built['identity']['sessionId']},
-                 tuiCheck={'model': target['model'], 'effort': target['effort'],
-                           'nativeUuid': built['identity']['nativeSessionId']},
-                 evaluation=built['evaluation'], callerArgs=caller_args)
+        built = build_identity(wid, receipt['handle'], state['pid'], plan, label,
+                               receipt, expect_turns=0, native_required=False)
+        if built['identity'].get('sessionId') is not None:
+            require(built['identity']['sessionId'] not in before_sessions,
+                    'orca session reused')
+        attempt = {
+            'number': attempt_no,
+            'label': label,
+            'plan': plan,
+            'receipt': receipt,
+            'pid': state['pid'],
+            'nativePath': state['path'],
+            'identity': built['identity'],
+            'rows': built['rows'],
+            'meta': built['meta'],
+            'createdAt': state['createdAt'],
+            'beforeSessions': before_sessions,
+            'sends': 0,
+            'verifiedTurns': 0,
+            'effortDrift': built.get('effortDrift'),
+            'prevSnap': None,
+        }
+        if built.get('effortDrift') is not None:
+            self.log('initial_effort_drift', attempt=attempt_no,
+                     handle=receipt['handle'], pid=state['pid'],
+                     detail=built['effortDrift'].summary(),
+                     sends=0, inFlight=False,
+                     plan=c.plan_summary(plan))
+        else:
+            self.log('initial', attempt=attempt_no, identity=built['identity'],
+                     nativeMeta={k: built['meta'].get(k) for k in (
+                         'id', 'model_provider', 'cwd', 'source', 'cli_version', 'originator',
+                         'thread_source', 'timestamp', 'forked_from_id')} if built['meta'] else None,
+                     initialHistory={
+                         'turns': 0,
+                         'taskStarted': 0,
+                         'forked': False,
+                         'nativeRolloutBeforeFirstTurn': built['nativePath'] is not None,
+                         'nativeBornAt': built['meta'].get('timestamp') if built['meta'] else None,
+                         'nativeSessionIdFromTui': built['identity']['nativeSessionId'],
+                         'orcaSessionId': built['identity'].get('sessionId'),
+                     },
+                     tuiCheck={'model': plan['expectedValues']['model'],
+                               'effort': plan['expectedValues']['effort'],
+                               'nativeUuid': built['identity']['nativeSessionId']},
+                     evaluation=built['evaluation'], callerArgs=plan['callerArgs'],
+                     plannedCallerArgs=plan['plannedCallerArgs'],
+                     expectedFinalArgs=plan['expectedFinalArgs'],
+                     plan=c.plan_summary(plan))
+        return attempt
 
-        def guard(expect_turns):
-            # Re-read target profile, worktree, identity, native prefix and TUI.
-            cfg_now = c.snapshot_profile_config(self.profile)
-            require(cfg_now == pre['configs'][self.profile],
-                    'target profile config changed during run')
-            require(cfg_now['matchesTarget'], 'target profile drift during run')
-            require(worktree_id() == wid, 'worktree drift')
-            built_now = build_identity(wid, receipt['handle'], state['pid'], self.profile,
-                                       self.label, self.cfg, expect_turns=expect_turns,
-                                       native_required=bool(expect_turns))
-            for k in ('handle', 'pid', 'paneKey', 'tabId', 'leafId', 'incarnationId',
-                      'worktreeId', 'nativeSessionId', 'command', 'sessionId'):
-                require(built_now['identity'][k] == state['identity'][k],
-                        'identity drift during run: ' + k)
-            require(built_now['rows'][:len(state['rows'])] == state['rows'], 'native prefix drift')
-            return built_now
+    def _compare_identity(self, attempt, built, expected_turns):
+        old = attempt['identity']
+        new = built['identity']
+        keys = ('handle', 'pid', 'paneKey', 'tabId', 'leafId', 'incarnationId',
+                'worktreeId', 'receiptProcessId', 'nativeSessionId', 'command',
+                'executable', 'profile', 'model', 'provider', 'baseUrl', 'agent')
+        for key in keys:
+            require(new.get(key) == old.get(key), 'identity drift during run: ' + key)
+        if old.get('harness') is not None:
+            require(new.get('harness') == old.get('harness'), 'identity drift during run: harness')
+        if old.get('cliVersion') is not None:
+            require(new.get('cliVersion') == old.get('cliVersion'),
+                    'identity drift during run: cliVersion')
+        if old.get('sessionId') is not None:
+            require(new.get('sessionId') == old['sessionId'],
+                    'identity drift during run: sessionId')
+        elif expected_turns == 0:
+            require(new.get('sessionId') is None,
+                    'unexpected Orca session before first turn')
+        elif new.get('sessionId') is not None:
+            require(new['sessionId'] not in attempt['beforeSessions'],
+                    'orca session reused')
 
-        turns_done = 0
-        prev_snap = None
-        for idx, (phase, prompt) in enumerate((('ready', c.READY_PROMPT),
-                                               ('followup', c.FOLLOWUP_PROMPT)), start=1):
-            built_now = guard(turns_done)
-            require(built_now['evaluation']['sources'] == state['eval']['sources'],
-                    'config source drift during run')
-            self.log('guard', beforeTurn=idx, handle=receipt['handle'], pid=state['pid'],
-                     nativeSessionId=state['native_id'], sessionId=built_now['identity']['sessionId'],
-                     model=target['model'], effort=target['effort'], provider=self.profile,
-                     sources=built_now['evaluation']['sources'], ok=True)
-            send_res = api('terminal', 'send', '--terminal', receipt['handle'],
-                           '--text', prompt, '--enter', '--wait-submit', '30')
-            summary = {}
-            for k in ('requestId', 'accepted', 'submitted', 'turnStarted', 'queued',
-                      'truncated', 'warning'):
-                if isinstance(send_res, dict) and k in send_res:
-                    summary[k] = send_res[k]
-            self.log('sent', turn=idx, phase=phase, prompt=prompt,
-                     receiptKeys=sorted(send_res.keys()) if isinstance(send_res, dict) else [],
-                     receipt=summary)
-            prefix = built_now['rows']
-            deadline = 180 if idx == 1 else 240
-            completed = None
-            for _ in range(deadline):
-                time.sleep(1)
-                if state.get('path') is None:
-                    try:
-                        state['path'] = str(native_path(state['native_id']))
-                    except c.Stop:
-                        continue
-                rows = read_rows(state['path'], strict=False)
-                if rows is None:
-                    continue
-                require(rows[:len(prefix)] == prefix, 'native prefix drift while waiting')
-                started, done = turn_counts(rows)
-                if done >= idx and started == idx:
-                    try:
-                        turns = c.turns_from_rows(rows)
-                    except c.Stop:
-                        continue
-                    if len(turns) == idx:
-                        completed = (rows, turns)
-                        break
-                if not ps_command(state['pid']):
-                    raise c.Stop('target process disappeared; terminal preserved')
-            require(completed is not None, 'turn timeout; original terminal preserved')
-            rows, turns = completed
-            state['nativePath'] = state.get('path')
-            if built.get('meta') is None or not built.get('meta'):
-                # First turn created the rollout; record its session_meta now.
+    def _recheck_profile(self, attempt):
+        cfg_now = c.snapshot_profile_config(self.profile, home=CODEX_HOME)
+        plan = attempt['plan']
+        require(c.profile_structure_key(cfg_now) == plan['configStructure'],
+                'profile structure drift during run')
+        changed = (cfg_now.get('model_reasoning_effort')
+                   != plan['rawDefaults'].get('model_reasoning_effort')
+                   or cfg_now.get('configMtime') != plan.get('configMtime'))
+        if changed:
+            self.log('profile_recheck', attempt=attempt['number'],
+                     defaultEffortBefore=plan['rawDefaults'].get('model_reasoning_effort'),
+                     defaultEffortNow=cfg_now.get('model_reasoning_effort'),
+                     mtimeChanged=cfg_now.get('configMtime') != plan.get('configMtime'),
+                     action='reverified actual argv/TUI/native; default file change alone does not stop')
+        return cfg_now
+
+    def _guard_before_send(self, attempt, expected_turns):
+        plan = attempt['plan']
+        wid = self.pre['worktreeId']
+        self._recheck_profile(attempt)
+        require(worktree_id() == wid, 'worktree drift during run')
+        built = build_identity(wid, attempt['receipt']['handle'], attempt['pid'], plan,
+                               attempt['label'], attempt['receipt'],
+                               expect_turns=expected_turns,
+                               native_required=bool(expected_turns))
+        self._compare_identity(attempt, built, expected_turns)
+        c.verify_native_checkpoint(self.profile, built['rows'], attempt['rows'],
+                                   expected_turns)
+        if built.get('effortDrift') is not None:
+            raise built['effortDrift']
+        if attempt['rows'] != built['rows']:
+            attempt['rows'] = built['rows']
+            attempt['nativePath'] = built['nativePath']
+        return built
+
+    def _wait_turn(self, attempt, expected_turns):
+        prefix = attempt['rows']
+        deadline = self.TURN_WAITS[expected_turns - 1]
+        completed = None
+        invalid = 0
+        while deadline > 0:
+            time.sleep(1)
+            deadline -= 1
+            if not ps_command(attempt['pid']):
+                raise c.Stop('target process disappeared; terminal preserved')
+            allow_missing = attempt.get('nativePath') is None
+            path = native_path(attempt['identity']['nativeSessionId'], allow_missing=allow_missing)
+            if path is None:
+                continue
+            attempt['nativePath'] = str(path)
+            try:
+                rows = read_rows(path, strict=True)
+            except c.Stop:
+                invalid += 1
+                if invalid >= 3:
+                    raise
+                continue
+            invalid = 0
+            require(rows[:len(prefix)] == prefix, 'native prefix drift while waiting')
+            started, done = c.turn_counts(rows)
+            require(started <= expected_turns and done <= expected_turns,
+                    'unexpected extra native turn')
+            if started > done:
+                continue
+            if started == expected_turns and done == expected_turns:
                 try:
-                    import datetime as dt
-                    meta0 = c.native_observed(rows)['session_meta']
-                    born_ts = dt.datetime.fromisoformat(
-                        (meta0.get('timestamp') or '').replace('Z', '+00:00')).timestamp()
-                except Exception:
-                    born_ts = 0
-                require(born_ts >= created - 2, 'native rollout not newly born')
-                require(meta0.get('id') == state['native_id']
-                        and meta0.get('model_provider') == self.profile
-                        and meta0.get('source') == 'cli'
-                        and meta0.get('thread_source') == 'user'
-                        and meta0.get('originator') == 'codex-tui'
-                        and not meta0.get('forked_from_id'),
-                        'native initial identity drift')
-                built['meta'] = meta0
-                self.log('native_created', turn=idx, nativeMeta={
-                    k: meta0.get(k) for k in ('id', 'model_provider', 'cwd', 'source',
-                                              'cli_version', 'originator', 'thread_source',
-                                              'timestamp', 'forked_from_id')},
-                    naturalBornAfterStart=born_ts >= created - 2)
-            # Orca read: wait for session + done state, record limited/truncation.
-            sid = None
-            snap = None
-            for _ in range(30):
-                inv = inventory(wid, self.label)
-                sid = inv['sessions'].get(receipt['paneKey'])
-                if sid:
-                    agent_place(wid, sid, receipt['paneKey'])
-                    snap = api('agent', 'read', sid)
-                    if snap.get('state') == 'done':
-                        break
-                time.sleep(1)
-            require(bool(sid) and snap is not None, 'orca session missing after turn')
-            require(state['identity']['sessionId'] in (None, sid), 'orca session changed')
-            bounded = snap.get('limited')
-            entries = snap.get('entries') or []
-            texts = [e.get('text') or '' for e in entries]
-            require(not any(('… (truncated)' in t) or ('... (truncated)' in t) for t in texts),
-                    'orca transcript shows truncation marker')
-            require(snap.get('source') == 'transcript' and snap.get('state') == 'done',
-                    'orca transcript state/source drift')
-            if idx == 1:
-                pairs = [(e.get('role'), e.get('text')) for e in entries]
-                require(bounded is False and pairs == [('user', c.READY_PROMPT),
-                                                       ('assistant', c.READY_REPLY)],
-                        'READY baseline mismatch or truncated')
-            else:
-                require(len(entries) >= 4, 'follow-up entries missing')
-                require([(e.get('role'), e.get('text')) for e in entries[:2]]
-                        == [('user', c.READY_PROMPT), ('assistant', c.READY_REPLY)],
-                        'READY baseline changed')
-                require(entries[2].get('role') == 'user' and entries[2].get('text') == c.FOLLOWUP_PROMPT,
-                        'follow-up prompt mismatch')
-                require(entries[-1].get('role') == 'assistant', 'follow-up final not assistant')
-            observed = c.native_observed(rows)
-            observed['tui'] = (api('terminal', 'show', '--terminal', receipt['handle'])
-                               ['terminal'].get('preview') or '')
-            final_args = shlex.split(state['cmd'])[1:]
-            ev = c.evaluate(self.profile, self.cfg, observed, final_args, [],
-                            new_session=True, require_turns=True)
-            require(len(turns) == idx, 'turn count mismatch at verify')
-            require(len(observed['turn_contexts']) == idx
-                    and len(observed['thread_settings']) >= idx, 'context/settings count mismatch')
-            curr_snap = {
-                'pid': state['pid'], 'nativeSessionId': state['native_id'],
-                'turnCount': len(turns), 'values': ev['values'],
-            }
-            if idx == 1:
-                newp = c.verify_new_process(before_pids, before_native,
-                                            state['pid'], state['native_id'],
-                                            built['meta'], len(turns))
-                cont = {'newProcess': newp}
-                # First turn must not contain tool calls (no-file READY registration).
-                require(not turns[0]['tools'], 'READY turn unexpectedly used tools')
-                require(turns[0]['reply'] == c.READY_REPLY, 'READY reply mismatch')
-            else:
-                cont = {'continuation': c.verify_continuation(prev_snap, curr_snap)}
-                require(not turns[1]['tools'], 'follow-up turn unexpectedly used tools')
-                require(bool(turns[1]['reply']), 'follow-up reply empty')
-            recall = (turns[idx - 1]['reply'].strip() == c.READY_REPLY) if idx == 2 else None
-            state['identity']['sessionId'] = sid
-            state['rows'] = rows
-            state['eval'] = ev
-            prev_snap = curr_snap
-            self.log('verified', turn=idx, phase=phase, turnId=turns[idx - 1]['id'],
-                     durationMs=turns[idx - 1]['durationMs'],
-                     timeToFirstTokenMs=turns[idx - 1]['timeToFirstTokenMs'],
-                     responses=turns[idx - 1]['responses'],
-                     tokens=turns[idx - 1]['tokens'],
-                     tools=turns[idx - 1]['tools'],
-                     replyDigest=turns[idx - 1]['replyDigest'],
-                     recallMatch=recall,
-                     values=ev['values'], sources=ev['sources'],
-                     turnContext=turns[idx - 1]['contexts'],
-                     threadSettings=turns[idx - 1]['threadSettings'],
-                     responseModels=turns[idx - 1]['responseModels'],
-                     orcaRead={'sessionId': sid, 'state': snap.get('state'),
-                               'source': snap.get('source'), 'limited': bounded,
-                               'entries': len(entries)},
-                     **cont)
+                    turns = c.turns_from_rows(rows)
+                except c.Stop:
+                    continue
+                if len(turns) == expected_turns:
+                    completed = (rows, turns, str(path))
+                    break
+        if completed is None:
+            self.log('timeout_recheck', turn=expected_turns, handle=attempt['receipt']['handle'],
+                     pid=attempt['pid'], resends=0,
+                     action='read-only timeout; no resend')
+            raise c.Stop('turn timeout; original terminal preserved')
+        return completed
 
-        # Final independent read-only re-verification without touching the target.
-        final_rows = read_rows(state['path'])
-        require(final_rows == state['rows'], 'final native drift')
-        final_turns = c.turns_from_rows(final_rows)
+    def _validate_turn_content(self, expected_turns, turns):
+        turn = turns[expected_turns - 1]
+        if expected_turns == 1:
+            require(bool(turn['userMessages'])
+                    and turn['userMessages'][-1] == c.READY_PROMPT,
+                    'native READY prompt mismatch')
+        else:
+            require(turn['userMessages'] == [c.FOLLOWUP_PROMPT],
+                    'native follow-up prompt mismatch')
+        require(bool(turn['assistantMessages']), 'native final answer missing')
+        require(all((msg or '').strip() == c.READY_REPLY
+                    for msg in turn['assistantMessages']),
+                'native READY reply mismatch')
+        require((turn['reply'] or '').strip() == c.READY_REPLY,
+                'native final answer mismatch')
+        require(not turn['tools'], 'READY turn used tools')
+        require(turn['responses'] >= 1, 'native turn has no model response')
+        return turn
+
+    def _read_orca(self, attempt, expected_turns):
+        wid = self.pre['worktreeId']
+        handle = attempt['receipt']['handle']
+        pane = attempt['receipt']['paneKey']
+        snap = None
+        sid = None
+        for _ in range(self.AGENT_WAIT):
+            inv = inventory(wid, attempt['label'])
+            sid = inv['sessions'].get(pane)
+            if sid:
+                require(list(inv['sessions'].values()).count(sid) == 1,
+                        'orca session not unique')
+                agent_place(wid, sid, pane)
+                snap = api('agent', 'read', sid)
+                if snap.get('state') == 'done':
+                    break
+            time.sleep(1)
+        require(bool(sid) and snap is not None, 'orca session missing after turn')
+        if attempt['identity'].get('sessionId') is None:
+            require(sid not in attempt['beforeSessions'], 'orca session reused')
+        else:
+            require(sid == attempt['identity']['sessionId'], 'orca session changed')
+        transcript = c.validate_orca_transcript(snap, expected_turns)
+        return sid, snap, transcript
+
+    def _send_and_verify(self, attempt, expected_turns, before_pids, before_native):
+        phase = 'ready' if expected_turns == 1 else 'followup'
+        prompt = c.READY_PROMPT if expected_turns == 1 else c.FOLLOWUP_PROMPT
+        plan = attempt['plan']
+        wid = self.pre['worktreeId']
+        handle = attempt['receipt']['handle']
+        send_result = api('terminal', 'send', '--terminal', handle,
+                          '--text', prompt, '--enter',
+                          '--wait-submit', str(self.SEND_WAIT_SUBMIT))
+        self.send_count += 1
+        attempt['sends'] += 1
+        send_obj = send_result.get('send') if isinstance(send_result, dict) else None
+        prompt_obj = send_obj.get('prompt') if isinstance(send_obj, dict) else None
+        self.log('send_receipt_raw', attempt=attempt['number'], turn=expected_turns,
+                 topKeys=sorted(send_result.keys()) if isinstance(send_result, dict) else [],
+                 sendKeys=sorted(send_obj.keys()) if isinstance(send_obj, dict) else [],
+                 promptKeys=sorted(prompt_obj.keys()) if isinstance(prompt_obj, dict) else [],
+                 accepted=(send_obj or {}).get('accepted') if isinstance(send_obj, dict) else None,
+                 stages=(prompt_obj or {}).get('stages') if isinstance(prompt_obj, dict) else None,
+                 requestId=(prompt_obj or {}).get('requestId') if isinstance(prompt_obj, dict) else None,
+                 provider=(prompt_obj or {}).get('provider') if isinstance(prompt_obj, dict) else None,
+                 observation=(prompt_obj or {}).get('observation') if isinstance(prompt_obj, dict) else None)
+        send_summary = c.validate_orca_send_receipt(send_result)
+        self.log('sent', attempt=attempt['number'], turn=expected_turns, phase=phase,
+                 prompt=prompt, receipt=send_summary)
+
+        rows, turns, path = self._wait_turn(attempt, expected_turns)
+        built = build_identity(wid, handle, attempt['pid'], plan, attempt['label'],
+                               attempt['receipt'], expect_turns=expected_turns,
+                               native_required=True)
+        self._compare_identity(attempt, built, expected_turns)
+        require(built['rows'] == rows, 'native rows changed during verification')
+        if built.get('effortDrift') is not None:
+            # Wrong-effort rounds are never accepted; a replacement scene starts over.
+            raise built['effortDrift']
+        ev = built['evaluation']
+        turn = self._validate_turn_content(expected_turns, turns)
+
+        sid, snap, transcript = self._read_orca(attempt, expected_turns)
+        observed = c.native_observed(rows)
+        observed['tui'] = built['preview']
+        ev = c.evaluate(self.profile, None, observed,
+                        shlex.split(built['identity']['command'])[1:],
+                        plan['callerArgs'], plan=plan, require_turns=True)
+        require(len(turns) == expected_turns, 'turn count mismatch at verify')
+        require(len(observed['turn_contexts']) == expected_turns
+                and len(observed['thread_settings']) >= expected_turns,
+                'context/settings count mismatch')
+
+        if expected_turns == 1:
+            meta = built['meta']
+            require(meta and meta.get('id') == attempt['identity']['nativeSessionId'],
+                    'native session_meta missing')
+            born_raw = meta.get('timestamp') or ''
+            try:
+                born = datetime.datetime.fromisoformat(
+                    born_raw.replace('Z', '+00:00')).timestamp()
+            except Exception:
+                raise c.Stop('native session timestamp unreadable')
+            require(born >= attempt['createdAt'] - 2, 'native rollout not newly born')
+            newp = c.verify_new_process(before_pids, before_native,
+                                        attempt['pid'], attempt['identity']['nativeSessionId'],
+                                        meta, len(turns))
+            cont = {'newProcess': newp}
+        else:
+            curr = {'pid': attempt['pid'],
+                    'nativeSessionId': attempt['identity']['nativeSessionId'],
+                    'turnCount': len(turns), 'values': ev['values']}
+            cont = {'continuation': c.verify_continuation(attempt['prevSnap'], curr)}
+        recall = turn['reply'].strip() == c.READY_REPLY if expected_turns == 2 else None
+        if expected_turns == 2:
+            require(recall is True, 'recall reply mismatch')
+
+        attempt['identity']['sessionId'] = sid
+        attempt['identity']['harness'] = built['identity'].get('harness')
+        attempt['identity']['cliVersion'] = built['identity'].get('cliVersion')
+        attempt['rows'] = rows
+        attempt['nativePath'] = path
+        attempt['meta'] = built['meta']
+        attempt['verifiedTurns'] = expected_turns
+        if expected_turns == 1:
+            attempt['prevSnap'] = {
+                'pid': attempt['pid'],
+                'nativeSessionId': attempt['identity']['nativeSessionId'],
+                'turnCount': 1, 'values': ev['values'],
+            }
+        self.log('verified', attempt=attempt['number'], turn=expected_turns, phase=phase,
+                 turnId=turn['id'], durationMs=turn['durationMs'],
+                 timeToFirstTokenMs=turn['timeToFirstTokenMs'],
+                 responses=turn['responses'], tokens=turn['tokens'], tools=turn['tools'],
+                 replyDigest=turn['replyDigest'], recallMatch=recall,
+                 values=ev['values'], sources=ev['sources'],
+                 turnContext=turn['contexts'], threadSettings=turn['threadSettings'],
+                 responseModels=turn['responseModels'],
+                 orcaRead={**transcript, 'sessionId': sid},
+                 actualFinalArgs=ev['actualFinalArgs'],
+                 rawDefaultEffort=ev['rawDefaultEffort'],
+                 defaultDifference=ev['defaultDifference'], action=ev['action'],
+                 **cont)
+        return built
+
+    def _drive_attempt(self, attempt, before_pids, before_native):
+        wid = self.pre['worktreeId']
+        for expected_turns in (1, 2):
+            while True:
+                try:
+                    built = self._guard_before_send(attempt, expected_turns - 1)
+                    break
+                except c.EffortDrift as exc:
+                    if self.correction_hook is None:
+                        raise
+                    self.corrections += 1
+                    self.log('correction_attempt', attempt=attempt['number'],
+                             beforeTurn=expected_turns, detail=exc.summary(),
+                             mode='in-place', sends=attempt['sends'],
+                             inFlight=False)
+                    if not self.correction_hook(attempt, exc):
+                        raise
+                    self.log('corrected', attempt=attempt['number'],
+                             beforeTurn=expected_turns, mode='in-place',
+                             action='recheck locked target')
+            plan = attempt['plan']
+            self.log('guard', attempt=attempt['number'], beforeTurn=expected_turns,
+                     handle=attempt['receipt']['handle'], pid=attempt['pid'],
+                     nativeSessionId=attempt['identity']['nativeSessionId'],
+                     sessionId=attempt['identity'].get('sessionId'),
+                     model=plan['expectedValues']['model'],
+                     effort=plan['expectedValues']['effort'],
+                     provider=plan['expectedValues']['provider'],
+                     sources=built['evaluation']['sources'],
+                     actualFinalArgs=built['evaluation']['actualFinalArgs'],
+                     ok=True)
+            self._send_and_verify(attempt, expected_turns, before_pids, before_native)
+
+        # Final independent read-only verification against the original binding.
+        self._recheck_profile(attempt)
+        require(worktree_id() == wid, 'worktree drift at final verification')
+        plan = attempt['plan']
+        final_built = build_identity(wid, attempt['receipt']['handle'], attempt['pid'], plan,
+                                     attempt['label'], attempt['receipt'],
+                                     expect_turns=2, native_required=True)
+        self._compare_identity(attempt, final_built, 2)
+        c.verify_native_checkpoint(self.profile, final_built['rows'], attempt['rows'], 2)
+        if final_built.get('effortDrift') is not None:
+            raise final_built['effortDrift']
+        final_turns = c.turns_from_rows(final_built['rows'])
         require(len(final_turns) == 2, 'final turn count')
-        observed = c.native_observed(final_rows)
-        observed['tui'] = (api('terminal', 'show', '--terminal', receipt['handle'])
-                           ['terminal'].get('preview') or '')
-        ev = c.evaluate(self.profile, self.cfg, observed,
-                        shlex.split(state['cmd'])[1:], [], require_turns=True)
-        total = c.last_total_tokens(final_rows) or {}
+        self._validate_turn_content(1, final_turns)
+        self._validate_turn_content(2, final_turns)
+        sid, snap, transcript = self._read_orca(attempt, 2)
+        require(sid == attempt['identity']['sessionId'], 'final Orca session drift')
+        ev = final_built['evaluation']
+        total = c.last_total_tokens(final_built['rows']) or {}
+        self.log('final_guard', attempt=attempt['number'],
+                 handle=attempt['receipt']['handle'], pid=attempt['pid'],
+                 nativeSessionId=attempt['identity']['nativeSessionId'],
+                 sessionId=sid, titleLabel=attempt['label'],
+                 worktreeId=wid, turns=2,
+                 matchesOriginalBinding=True, values=ev['values'],
+                 sources=ev['sources'], actualFinalArgs=ev['actualFinalArgs'],
+                 orcaRead=transcript, ok=True)
         self.log('complete', status='ok', run=self.name, profile=self.profile,
-                 handle=receipt['handle'], pid=state['pid'],
-                 nativeSessionId=state['native_id'], turns=2,
+                 attempts=len(self.attempts), corrections=self.corrections,
+                 handle=attempt['receipt']['handle'], pid=attempt['pid'],
+                 nativeSessionId=attempt['identity']['nativeSessionId'],
+                 sessionId=sid, label=attempt['label'], turns=2,
                  responses=sum(t['responses'] for t in final_turns),
                  responseTokens=sum(t['tokens']['total_tokens'] for t in final_turns),
-                 totalTokenUsage=total, fee=None, retries=0,
+                 totalTokenUsage=total, fee=None,
+                 feeNote='native rollout has no billing currency/price field',
+                 retries=0, sendRetries=0, modelRetries=None,
+                 relaunchAttempts=len(self.attempts) - 1,
                  toolCalls=sum(len(t['tools']) for t in final_turns),
                  values=ev['values'], sources=ev['sources'],
-                 nativePath=state['nativePath'],
-                 nativeSha256=c.sha256_file(state['nativePath']))
+                 rawDefaults=plan['rawDefaults'], callerArgs=plan['callerArgs'],
+                 plannedCallerArgs=plan['plannedCallerArgs'],
+                 expectedFinalArgs=plan['expectedFinalArgs'],
+                 actualFinalArgs=ev['actualFinalArgs'],
+                 defaultMatched=plan['defaultMatched'],
+                 defaultDifference=plan.get('defaultDifference'),
+                 action=plan.get('action'),
+                 orcaRead=transcript,
+                 nativePath=str(attempt['nativePath']),
+                 nativeSha256=c.sha256_file(attempt['nativePath']),
+                 tokenScope='new target terminal only; initiator tokens excluded',
+                 cumulativeNote='not added to old r-08/r-09 records')
         return 0
 
-    def stop(self, reason):
-        self.log('stop', status='stop', run=self.name, profile=self.profile, reason=reason)
+    def _old_attempt_has_inflight(self, attempt):
+        path = attempt.get('nativePath')
+        if path is None:
+            return attempt.get('sends', 0) > 0
+        rows = read_rows(path, strict=True)
+        started, done = c.turn_counts(rows)
+        return started != done or attempt.get('sends', 0) > done
+
+    def _repair_plan(self, plan, drift):
+        if plan['sources']['effort'] != 'profile-default':
+            return None
+        cfg_now = c.snapshot_profile_config(self.profile, home=CODEX_HOME)
+        require(c.profile_structure_key(cfg_now) == plan['configStructure'],
+                'profile structure drift; cannot auto repair')
+        target = c.TARGETS[self.profile]
+        override = ['-c', f'model_reasoning_effort="{target["effort"]}"']
+        new_plan = json.loads(json.dumps(plan))
+        new_plan['plannedCallerArgs'] = list(plan['plannedCallerArgs']) + override
+        new_plan['expectedFinalArgs'] = list(plan['expectedFinalArgs']) + override
+        new_plan['sources'] = dict(plan['sources'], effort='auto-override')
+        new_plan['action'] = {
+            'kind': 'repair-effort-override',
+            'scope': 'process',
+            'reason': drift.reason,
+            'target': target['effort'],
+            'args': override,
+        }
+        new_plan['actions'] = list(plan.get('actions') or []) + [new_plan['action']]
+        return new_plan
+
+    def run(self):
+        pre = self.pre
+        wid = pre['worktreeId']
+        plan = self.plan
+        self.log('baseline', **self._baseline_fields(),
+                 plan=c.plan_summary(plan))
+        self.log('initiator', **pre['initiator'])
+        before_pids = set(all_codex_pids())
+        before_native = {os.environ.get('CODEX_THREAD_ID', '')}
+        before_native.update(pre.get('beforeNativeIds') or [])
+        attempt_no = 1
+        while True:
+            try:
+                attempt = self._start_attempt(plan, attempt_no, before_pids, before_native)
+                self.attempts.append(attempt)
+                if attempt.get('effortDrift') is not None:
+                    raise attempt['effortDrift']
+                return self._drive_attempt(attempt, before_pids, before_native)
+            except c.EffortDrift as exc:
+                current = self.attempts[-1] if self.attempts else None
+                in_flight = current is not None and self._old_attempt_has_inflight(current)
+                self.log('effort_drift', attempt=attempt_no,
+                         detail=exc.summary(), inFlight=bool(in_flight),
+                         sends=self.send_count, corrections=self.corrections,
+                         plan=c.plan_summary(plan))
+                if in_flight:
+                    raise c.Stop('effort drift with in-flight request; preserved for read-only recheck')
+                require(attempt_no < self.MAX_ATTEMPTS,
+                        'effort correction exhausted; preserved original scene')
+                fixed = self._repair_plan(plan, exc)
+                require(fixed is not None,
+                        'effort correction ineffective; no supported second local method')
+                self.log('correction', attempt=attempt_no,
+                         oldHandle=(current or {}).get('receipt', {}).get('handle'),
+                         oldPid=(current or {}).get('pid'),
+                         oldTurns=(current or {}).get('verifiedTurns', 0),
+                         inFlight=False, oldScenePreserved=True,
+                         action='new exclusive terminal with process-local override',
+                         newPlan=c.plan_summary(fixed))
+                self.corrections += 1
+                plan = fixed
+                attempt_no += 1
+            except c.Stop:
+                raise
+
+    def stop(self, reason, attempt=None):
+        attempt = attempt or (self.attempts[-1] if self.attempts else None)
+        fields = {
+            'status': 'stop', 'run': self.name, 'profile': self.profile,
+            'reason': reason, 'sends': self.send_count,
+            'corrections': self.corrections,
+            'sendRetries': 0, 'modelRetries': None,
+            'terminalPreserved': True,
+            'recovery': 'preserve scene; read-only recheck original request; '
+                        'repair only after no in-flight request and old attempt ended',
+        }
+        if attempt:
+            fields.update({
+                'handle': attempt['receipt']['handle'],
+                'pid': attempt['pid'],
+                'label': attempt['label'],
+                'nativeSessionId': attempt['identity'].get('nativeSessionId'),
+                'nativePath': attempt.get('nativePath'),
+                'turnsVerified': attempt.get('verifiedTurns', 0),
+            })
+        try:
+            self.log('stop', **fields)
+        except Exception:
+            pass
         return 2
 
 
-def record_preflight_stop():
-    """Write an auditable pre-flight stop record; never creates a terminal."""
-    pre = preflight({}, require_profile=None)
-    name = 'r09-' + secrets.token_hex(6) + '-glm-stop'
-    root = BASE / 'orca/runs'
-    root.mkdir(parents=True, exist_ok=True)
-    run_dir = root / name
-    os.mkdir(run_dir, 0o700)
-    fh = os.fdopen(os.open(run_dir / 'record.md',
-                           os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8')
+def _open_preflight_store(profile, base=None, name=None):
+    base = Path(base or BASE)
+    try:
+        rel = base.relative_to(c.ROOT)
+    except ValueError:
+        raise c.Stop('run base outside project root')
+    runs_rel = rel / 'orca/runs'
+    name = name or ('r09-' + secrets.token_hex(6) + '-preflight'
+                    + (('-'+profile) if profile else ''))
+    store = c.SafeRunRecord(c.ROOT, runs_rel, name)
+    return store, name
+
+
+def _write_preflight_record(store, name, pre, profile):
     start = time.time()
+    store.write({'event': 'open', 'elapsed': 0.0, 'time': start, 'run': name,
+                 'path': str(store.path), 'cwd': str(c.ROOT),
+                 'worktreeId': pre.get('worktreeId'), 'profile': profile or 'all',
+                 'kind': 'preflight-record'})
+    if pre:
+        store.write({'event': 'baseline', 'elapsed': 0.0, 'time': 0.0,
+                     'orcaVersion': pre.get('orcaVersion'),
+                     'launcher': pre.get('launcher'),
+                     'profiles': {k: _profile_summary(v)
+                                  for k, v in (pre.get('configs') or {}).items()},
+                     'targets': c.TARGETS})
+        store.write({'event': 'initiator', 'elapsed': 0.0, 'time': 0.0,
+                     **(pre.get('initiator') or {})})
+    result, reason = _preflight_result(pre, profile) if pre else ('stop', 'preflight unavailable')
+    store.write({'event': 'preflight', 'elapsed': 0.0, 'time': 0.0,
+                 'terminalCreated': False, 'modelCalls': 0,
+                 'selectedProfile': profile,
+                 'result': result,
+                 'blockingReason': reason,
+                 'plans': _plans_report(pre) if pre else None})
+    if result != 'ok':
+        store.write({'event': 'stop', 'elapsed': 0.0, 'time': 0.0,
+                     'status': 'stop', 'run': name, 'profile': profile or 'all',
+                     'reason': reason, 'terminalCreated': False, 'modelCalls': 0,
+                     'recovery': 'repair the reported structural/route/entry condition; '
+                                 'effort-only differences are auto-overridden, not blocked'})
+    return result, reason
 
-    def log(event, **fields):
-        fh.write(json.dumps({'event': event, 'elapsed': 0.0, 'time': round(time.time() - start, 3),
-                             **fields}, ensure_ascii=False) + '\n')
-        fh.flush()
 
-    log('open', run=name, path=str(run_dir), time=start, cwd=str(c.ROOT),
-        worktreeId=pre['worktreeId'], profile='glm', kind='preflight-stop')
-    log('baseline', orcaVersion=pre['orcaVersion'], launcher=pre['launcher'],
-        profiles={k: {kk: v.get(kk) for kk in (
-            'profile', 'model', 'model_reasoning_effort', 'model_provider', 'provider',
-            'providerKeys', 'hasProfiles', 'configPath', 'configMtime', 'matchesTarget', 'drift')}
-            for k, v in pre['configs'].items()},
-        targets=c.TARGETS)
-    log('initiator', **pre['initiator'])
-    log('preflight', terminalCreated=False, modelCalls=0,
-        target='glm', result='stop',
-        reason='glm profile default effort is max, target is high; omission would not pre-lock target',
-        config=pre['configs']['glm'])
-    log('stop', status='stop', run=name, profile='glm',
-        reason='profile default drift: glm model_reasoning_effort=max (target high); no terminal created',
-        recovery='authorized owner restores ~/.codex/glm.config.toml model_reasoning_effort=high (or confirms a new target), then re-run preflight and default probe')
-    fh.close()
-    return name
+def record_preflight(profile=None, base=None, name=None):
+    """Write a preflight record through the same safe exclusive path as runs."""
+    store, run_name = _open_preflight_store(profile, base=base, name=name)
+    pre = None
+    pre_error = None
+    configs = {}
+    try:
+        try:
+            pre = preflight(configs, require_profile=None)
+        except c.Stop as exc:
+            pre_error = str(exc)
+        if pre_error is not None:
+            store.write({'event': 'open', 'elapsed': 0.0, 'time': time.time(),
+                         'run': run_name, 'path': str(store.path), 'cwd': str(c.ROOT),
+                         'profile': profile or 'all', 'kind': 'preflight-record'})
+            store.write({'event': 'preflight', 'elapsed': 0.0, 'time': 0.0,
+                         'terminalCreated': False, 'modelCalls': 0,
+                         'selectedProfile': profile, 'result': 'stop',
+                         'blockingReason': pre_error, 'plans': None})
+            store.write({'event': 'stop', 'elapsed': 0.0, 'time': 0.0,
+                         'status': 'stop', 'run': run_name, 'profile': profile or 'all',
+                         'reason': pre_error, 'terminalCreated': False, 'modelCalls': 0})
+            return {'status': 'stop', 'run': run_name, 'reason': pre_error}
+        result, reason = _write_preflight_record(store, run_name, pre, profile)
+        return {'status': result, 'run': run_name, 'reason': reason,
+                'plans': _plans_report(pre)}
+    finally:
+        store.close()
+
+
+def _preflight_public(pre, profile):
+    result, reason = _preflight_result(pre, profile)
+    return {
+        'status': result,
+        'selectedProfile': profile,
+        'blockingReason': reason,
+        'worktreeId': pre['worktreeId'],
+        'orcaVersion': pre['orcaVersion'],
+        'launcher': pre['launcher'],
+        'initiator': pre['initiator'],
+        'profiles': {k: _profile_summary(v) for k, v in pre['configs'].items()},
+        'plans': _plans_report(pre),
+    }
 
 
 def main():
@@ -655,46 +1229,68 @@ def main():
     ap.add_argument('--preflight', action='store_true')
     ap.add_argument('--preflight-record', action='store_true')
     args = ap.parse_args()
-    configs = {}
+    if args.preflight and args.preflight_record:
+        ap.error('choose either --preflight or --preflight-record')
+
     if args.preflight_record:
         try:
-            name = record_preflight_stop()
-            print(json.dumps({'status': 'stop-recorded', 'run': name}, ensure_ascii=False))
-            return 2
+            out = record_preflight(profile=args.profile)
         except c.Stop as exc:
             print(json.dumps({'status': 'stop', 'stage': 'preflight-record',
                               'reason': str(exc)}, ensure_ascii=False))
             return 2
-    if not args.profile and not args.preflight:
-        ap.error('--profile is required unless --preflight')
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get('status') == 'ok' else 2
+
+    if args.preflight:
+        configs = {}
+        try:
+            pre = preflight(configs, require_profile=None)
+        except c.Stop as exc:
+            print(json.dumps({'status': 'stop', 'stage': 'preflight',
+                              'reason': str(exc)}, ensure_ascii=False))
+            return 2
+        out = _preflight_public(pre, args.profile)
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0 if out['status'] == 'ok' else 2
+
+    if not args.profile:
+        ap.error('--profile is required for execution')
+    configs = {}
     try:
-        pre = preflight(configs, require_profile=args.profile if not args.preflight else None)
+        pre = preflight(configs, require_profile=None)
     except c.Stop as exc:
-        print(json.dumps({'status': 'stop', 'stage': 'preflight', 'reason': str(exc)},
+        print(json.dumps({'status': 'stop', 'stage': 'preflight',
+                          'reason': str(exc)}, ensure_ascii=False))
+        return 2
+    result, reason = _preflight_result(pre, args.profile)
+    if result != 'ok':
+        try:
+            rec = record_preflight(profile=args.profile)
+            rec_reason = rec.get('reason') or reason
+        except c.Stop as exc:
+            rec_reason = str(exc)
+        print(json.dumps({'status': 'stop', 'stage': 'preflight',
+                          'profile': args.profile, 'reason': rec_reason},
                          ensure_ascii=False))
         return 2
-    if args.preflight:
-        print(json.dumps({'preflight': 'ok', 'worktreeId': pre['worktreeId'],
-                          'orcaVersion': pre['orcaVersion'],
-                          'launcher': pre['launcher'],
-                          'initiator': pre['initiator'],
-                          'configs': {k: {kk: v.get(kk) for kk in (
-                              'profile', 'model', 'model_reasoning_effort', 'model_provider',
-                              'providerKeys', 'hasProfiles', 'matchesTarget', 'drift',
-                              'configMtime')}
-                              for k, v in pre['configs'].items()}}, ensure_ascii=False, indent=1))
-        return 0
-    run = Run(args.profile, configs, pre)
+    try:
+        run = Run(args.profile, configs, pre)
+    except c.Stop as exc:
+        print(json.dumps({'status': 'stop', 'stage': 'storage',
+                          'profile': args.profile, 'reason': str(exc)},
+                         ensure_ascii=False))
+        return 2
     try:
         code = run.run()
     except c.Stop as exc:
         code = run.stop(str(exc))
-    except Exception as exc:  # keep the scene and a minimal, non-sensitive reason
+    except Exception as exc:
         code = run.stop(type(exc).__name__ + ': ' + str(exc)[:160])
     finally:
         run.close()
-    print(json.dumps({'status': 'ok' if code == 0 else 'stop', 'run': run.name,
-                      'profile': args.profile}, ensure_ascii=False))
+    print(json.dumps({'status': 'ok' if code == 0 else 'stop',
+                      'run': run.name, 'profile': args.profile}, ensure_ascii=False))
     return code
 
 

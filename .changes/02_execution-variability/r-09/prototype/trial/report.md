@@ -1,203 +1,159 @@
-# r-09 T-02 独立复核与负责人亲试指南
+# r-09 T-03 独立复核与负责人亲试指南（补修版）
 
 > 日期：2026-12-28（Asia/Shanghai）
-> 方式：仅只读复核 [evidence.md](../evidence.md) 所指的脱敏现场、原始非敏感配置与原生轮次记录，以及 r-07、r-08 的对应报告、运行说明与验证逻辑。本报告未启动终端、未投递、未重跑、未访问凭据，也未触发密码弹窗；未修改证据、规格、工单或持久文档。
-> 目标：对本项目唯一 Orca 工作区 `bf24deb0-a772-451a-8623-85391df2a67f::/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow` 内 V5 受管 Codex CLI 的 Orchestrator `codex-ds` 与 Worker `codex-glm` 分别复核配置控制与延续，交付可操作的亲试步骤。
+> 方式：只读核对 [evidence.md](../evidence.md)、新旧 `orca/runs/*/record.md`、原生 rollout 非敏感字段与 `continuity.py` / `probe.py` / 本地测试；未改全局配置、P-004 启动器、Orca、账户、权限、旧记录或工单。T-03 新增了受管入口下的 GLM 真实补测与预检记录，并修正了强度自动纠正、身份绑定与会话隔离。
+> 目标工作区：`bf24deb0-a772-451a-8623-85391df2a67f::/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow`（Git 根与真实项目根一致、唯一）。目标：DS `ds/deepseek-flash/high/https://api.deepseek.com`；GLM `glm/glm-5.3/high/https://open.bigmodel.cn/api/v1`（`responses`）。
 
-## 一、独立复核结论摘要
+## 一、当前结论摘要
 
-| 侧 | Harness / 入口 | Profile | 模型 ID | 思考强度 | 路由目标与已核实边界 | 首次 → 复用 → 新开 | 当前判定 |
-|---|---|---|---|---|---|---|---|
-| Orchestrator | Codex CLI `0.177.1`；`env -u CODEX_HOME /Users/heli/.local/bin/codex-ds` | `ds`（封装强制 `-p ds`） | `deepseek-flash` | `high` | provider `ds`、Profile `base_url=https://api.deepseek.com`；原生 provider 已核对，**未验证网络落点** | r-08 显式首轮 → 同进程接票轮；r-09 默认首轮 → 同进程后续轮；r-09 新进程首轮 | **已证实**（r-08 显式 + r-09 默认实测） |
-| Worker | Codex CLI `0.177.1`；`env -u CODEX_HOME /Users/heli/.local/bin/codex-glm` | `glm`（封装强制 `-p glm`） | `glm-5.3` | 目标 `high` | provider `glm`、Profile `base_url=https://open.bigmodel.cn/api/v1`；原生 provider 已核对，**未验证网络落点** | r-08 显式首轮 → 同进程实施/补修；另开评审新进程 | r-08 显式条件**已证实**；r-09 当前入口默认省略**未验证（停止）** |
+| 侧 | Harness / 入口 | Profile / 模型 / 强度 | 路由核对与边界 | 首次 → 原会话复用 → 新开对照 | 当前判定 |
+|---|---|---|---|---|---|
+| Orchestrator | Codex CLI `0.177.1`；`env -u CODEX_HOME ~/.local/bin/codex-ds` | `ds` / `deepseek-flash` / `high` | provider `ds`、Profile `base_url=https://api.deepseek.com`；已核对原生 provider，**未验证网络落点** | r-08 显式首轮 → 同进程接票；r-09 默认首轮 `r09-55b8b787d71e` → 同进程后续；r-09 新进程默认已证实 | **已证实**（默认与显式条件分开） |
+| Worker | Codex CLI `0.177.1`；`env -u CODEX_HOME ~/.local/bin/codex-glm` | `glm` / `glm-5.3` / `high` | provider `glm`、Profile `base_url=https://open.bigmodel.cn/api/v1`；已核对原生 provider，**未验证网络落点** | r-08 显式首轮/复用/另开评审已证实；r-09 当前默认新进程 `r09-93536d0059ba` 的 READY + 同会话后续轮已证实 | **当前默认入口已证实**；历史 `r09-dbd...`（记录 `max`）保留为历史停止场 |
 
-**第二阶段工程结论的核心边界**：
+**当前核心规则（已写入 `continuity.py` 与 `probe.py`）**：
 
-1. 先区分“进程内延续”“封装重新指定”“调用者显式重指定”“Profile 默认匹配”：同值不等于继承；调用者传了与默认相同的值，只证明显式重指定生效，不证明必须传参。
-2. r-08 最终场（`r08-5311a83193dd`）的两端调用者都显式传了 `-m <model> -c model_reasoning_effort="high"`，当时 Profile 默认也是同值，故该场只能证实“显式重指定后生效 + 同进程延续”。
-3. r-09 DS 新进程默认省略 `-m/-c` 的现场证明：封装注入模型、Profile 默认给 `high`，四项仍命中目标；同进程后续轮未重设且逐轮一致，为**进程内保留**。
-4. r-09 当前 `~/.codex/glm.config.toml` 的 `model_reasoning_effort` 已从 r-08 时的 `high` 变为 `max`（mtime 2026-12-28 16:50:26）。省略 `-c` 会启动 `max`，与目标 `high` 失配；按“不得为对照启动错误配置/漂移即停”，未创建 GLM 终端，未发请求。**GLM 当前入口的默认省略结论保持开放**，恢复条件见第三节。
-5. 路由只能核对实际 provider（原生 `session_meta.model_provider` / `thread_settings.model_provider_id`）与对应 Profile 的 `base_url` 配置；未抓包、未查服务端，不能宣称网络实际落点已核实。
+1. **默认命中即省略可选覆盖**：Profile 默认强度已是目标 `high` 时，不传 `-c`，来源记 `profile-default`，不生成虚假漂移记录；DS 与 GLM 当前快照均为 `high`（GLM 配置文件 mtime `17:07:48`，变化来源未知，本任务未写）。
+2. **强度不同只自动改本次进程**：默认 `max` 而目标 `high` 时，启动计划自动追加 `-c 'model_reasoning_effort="high"'`，保留其余设置，不改 `~/.codex/*.config.toml`，不需要负责人逐次批准。原始默认、调用者参数、封装后 argv 与运行实值分别记录。
+3. **运行中发现仅强度失配**：先拦住该次发送；当前 Codex CLI 无经证实的进程内改 effort 方法，因此在确认无在途请求、旧尝试已结束后，自动新建独占终端并以正确 `-c` 从首轮重验；保留原场，不重投、不换执行端。纠正仍无效则 0 发送并停止。
+4. **其他差异不得被强度纠正掩盖**：Profile、模型、provider/`base_url`、受保护配置、入口、Catalog 或身份异常在预检阻断，不创建终端；默认文件仅有 mtime/默认强度变化时重新核实实际进程/TUI/原生值，不因时间戳单独中断。
+5. **不是“出错就停”**：普通强度差异自动纠正并继续；只有身份/路由/其他配置漂移、在途请求、重复或不可读原生记录、终答缺失/截断、纠正无效等真正阻塞才暂停受影响路径并记录恢复条件。
 
-## 二、从记录独立核对的身份、轮次、任务与产物
+## 二、本次补修后的真实证据
 
-以下字段逐项对照 `evidence.md` 所引 `record.md` 与原生 rollout；未在本报告转载随机代号或对话正文。
+### 1. 既有证据只读复核（未改旧记录）
 
-### 1. r-08 最终场 `r08-5311a83193dd`
+- **r-08 最终场 `r08-5311a83193dd`**（显式 `-m/-c` 条件）：DS 发起方 2 轮、GLM 实施者 3 轮、GLM 另开评审 2 轮均命中 `ds/deepseek-flash/high` 与 `glm/glm-5.3/high`；三者的来源均为 `caller-explicit`（model/effort）、`wrapper-forced`（profile）与 `profile-config`（route）；当时 Profile 默认也均为 `high`。原生 `turn_context`、`thread_settings_applied`、`token_usage_record.model` 逐轮一致。
+- **r-09 DS 默认场 `r09-55b8b787d71e`**：`created.command` 仅 `exec env -u CODEX_HOME ~/.local/bin/codex-ds`、`callerArgs=[]`；实际进程 `/opt/homebrew/bin/codex -p ds -m deepseek-flash`（无 `-c`），两轮均 `high`，来源 `model=wrapper-injected`、`effort=profile-default`；同 PID `72610`、同原生会话 `01a2bbe0-...`、同 Orca session；2 请求、0 工具、135,428 Token；两轮终答 `READY`，Orca `limited=false`。
+- **历史 GLM 停止场 `r09-dbd044ba4e0c-glm-stop`**：当时预检读到 `model_reasoning_effort=max`（16:50:26），按旧规则停止，0 调用。该历史记录与“当时停止原因”保留，不追认；T-03 的新规则已改为自动进程内覆盖，不再要求负责人手改默认值。
 
-| 对象 | 实际启动者/入口 | 标签（记录可核对） | handle | 实例 incarnation | 进程 PID / 命令 | 原生会话 | Orca session | 独立对话轮 |
-|---|---|---|---|---|---|---|---|---:|
-| DS 发起方 | 当前 `codex-ds`（由负责人/主控启动） | **r-08 record 未显式记录 DS 标签（记录缺口，不臆造）** | `term_c6551d5f-d02c-4474-8e06-9339788f0064` | `d135dced-ac71-4f56-bcb8-1543a1601a5c` | `27563`；`/opt/homebrew/bin/codex -p ds -m deepseek-flash -c model_reasoning_effort="high"` | `01a2bbb7-d247-7593-a9b4-e0afdd984e2d` | `d336de4d-d4f7-4ee8-b50c-6262d07c25bf` | **2**（READY、接票） |
-| GLM 实施者 | DS 经 Orca 新开 | `r08-5311a83193dd-impl` | `term_a3523960-c737-4c28-8788-59df0fcec006` | `000b767a-a1ef-4398-934c-03f87bb5a0b0` | `28158`；`/opt/homebrew/bin/codex -p glm -m glm-5.3 -c model_reasoning_effort="high" ...` | `01a2bbb8-4c28-73f0-aa84-83ba468a9f75` | `13fcb110-86bd-4670-88e9-c067cec90afa` | **3**（READY、实施、补修） |
-| GLM 评审者 | DS 另开（新进程、新会话） | `r08-5311a83193dd-review` | `term_6e97d857-eb52-47c6-b31f-be6840711877` | `e5381fd6-4082-4f98-9bbe-9f1e8fa495f5` | `32676`；同模板显式 `-m glm-5.3 -c high` | `01a2bbb9-d04f-7173-8d88-d299f2f3b75b` | `d618fd59-b30e-4b79-9115-2d45b2fea9ed` | **2**（READY、评审） |
+### 2. T-03 新增 GLM 预检与尝试
 
-- 轮次口径：DS 第 2 轮的 40 次模型请求与 40 次工具调用是**同一轮内**的工具循环，不能算作 40 个独立对话轮；独立轮次以 `task_started/task_complete` 与各自 `turn_context` 为准。原生记录显示 DS 2 个 `turn_context`、GLM 实施者 3 个、评审者 2 个，`thread_settings_applied` 分别 2/3/2 条，值均为 `model_provider_id` 对应 `ds`/`glm`、`model` 对应 `deepseek-flash`/`glm-5.3`、`reasoning_effort=high`。
-- 实施/补修同一 Worker：同一 `term_a352...`、PID `28158`、原生 `01a2bbb8-...`、Orca session `13fcb110-...`；评审另开：`term_6e97...`、PID `32676`、原生 `01a2bbb9-...`，初始历史只有 READY 前上下文，无实施对话。
-- 任务回执与适用产物（r-08 record `sent/fetched/verified/artifact` 行与 r-08 报告）：3 封 dispatch 邮件、各 1 条警告、各 1 次查信、0 重投；`verified` 的 `checks=1, retries=0`：
-
-| 任务 | 邮件 ID | 发前基线条数 | 轮耗时 | 终答字节 | 产物 | 结论 |
-|---|---|---:|---:|---:|---|---|
-| 实施 | `msg_b7859d6f3ae2` | 2 | 75,537 ms | 49 | `a.txt` 24 字节，目录内唯一普通单链接文件 | 独立成功、匹配 |
-| 评审（另开新进程） | `msg_69b7a4a90f03` | 2 | 18,675 ms | 28 | 只读 `a.txt`；未改写 | 独立成功、匹配 |
-| 补修（原实施会话） | `msg_ec9edcfb8a37` | 6 | 18,707 ms | 28 | `fixed.txt` 24 字节，同值、目录内唯一普通单链接文件 | 独立成功、匹配 |
-
-- `agent read` 结果：r-08 结束时 DS 的读取曾出现 `limited=true`，已用原生记录补核；GLM 读取 `limited=false`，无两种截断标记（`… (truncated)` / `... (truncated)`）。任务文本、终答与产物字节均经独立比对（报告见 r-08 report）。
-
-### 2. r-09 新增记录
-
-| 场次 | 对象 | 启动者 | 标签 | handle / incarnation | PID / 命令 | 原生会话 / Orca session | 实际轮次 | 结论 |
-|---|---|---|---|---|---|---|---|---:|---|
-| `r09-55b8b787d71e` | DS 新终端 | 当前 `codex-ds` 任务终端（PID 46345，原生 `01a2bbd3-...`） | `r09-55b8b787d71e-ds` | `term_c3edc907-5416-4b86-a7ac-31b332073ed4` / `6a239806-15d3-43c2-b6a8-854a379ad7ac` | `72610`；`/opt/homebrew/bin/codex -p ds -m deepseek-flash`（无 `-c`） | `01a2bbe0-3465-7ac2-961d-60bc48f2485b` / `743c308e-52c2-4a1e-8704-c2b81a2a4882` | **2**（READY、后续回忆） | **干净通过**，配置逐轮一致，`limited=false` |
-| `r09-dbd044ba4e0c-glm-stop` | GLM 预检 | 当前 `codex-ds` | 无（未创建） | 无 | 无 | 无 | 0 | **停止**：Profile 默认 `max` 与目标 `high` 漂移 |
-| `r09-11b4df33dfdf` | DS 空闲目标 | 当前 `codex-ds` | `r09-11b4df33dfdf-ds` | `term_15a6e2c6-...` / `6cf4d010-...` | `47317`；同默认入口 | `01a2bbda-a01f-7742-9d6d-f994ebc24c4a` / 未注册 | 0 | 控制器启动等待缺陷；未发请求，保留现场 |
-| `r09-1af2320638aa` | DS | 当前 `codex-ds` | `r09-1af2320638aa-ds` | `term_e81d2f8d-...` / `4b774e93-...` | `49449`；同默认入口 | `01a2bbdc-1710-7293-a2c6-137699f3c817` / `4816dfdd-...` | 2（原生均成功） | 控制器解析缺陷；不计通过，保留旁证 |
-| `r09-52b5d21f4ff4` | DS | 当前 `codex-ds` | `r09-52b5d21f4ff4-ds` | `term_a8e9cd59-...` / `6a16e712-...` | `71908`；同默认入口 | `01a2bbdf-e412-7bb2-8ea3-cce924e8bdea` / `c06f6ae6-...` | 2（原生均成功） | 控制器比较缺陷；不计通过，保留旁证 |
-
-- r-09 干净场每轮交叉项：进程 argv `-p ds -m deepseek-flash`（无 `-c`）、TUI `deepseek-flash high`、`session_meta.model_provider=ds`、`turn_context` `deepseek-flash/high`、`thread_settings_applied` `deepseek-flash/ds/high`、响应模型 `deepseek-flash`；首轮前 0 轮、无 fork；第二轮同 PID/同原生会话/同 Orca session，值逐轮一致。
-- 控制器失败场的原因均在本地 `r-09/prototype` 检查器，不是 Harness、Orca、模型或目标配置失败；修复后经 30 项本地测试与 r09-55b 真实复测通过。证据与记录保留，不重写失败历史。
-
-## 三、已证实 / 失败 / 未验证（故障层、停止点、恢复条件）
-
-| 项目 | 状态 | 故障/证据层 | 停止点与影响 | 恢复条件 |
-|---|---|---|---|---|
-| DS 默认入口新进程四项命中目标（`r09-55b8b787d71e`） | **已证实** | 真实现场（Harness+Profile+Orca 封装） | — | — |
-| DS 同进程/同原生会话后续轮保留（r-08 接票 + r-09 后续轮） | **已证实** | 真实现场原生 `turn_context`/`thread_settings` 与同 PID 证据 | — | — |
-| GLM r-08 显式条件的首次/复用/新开四项命中目标与任务产物 | **已证实（有条件）** | r-08 真实现场；调用者显式 `-m/-c` | 只证明显式重指定生效，不证明必须传参；网络落点未验证 | 需要默认复现证据时按下方恢复 |
-| GLM 当前入口默认省略复现 | **失败/停止（未验证）** | Profile 配置层：`~/.codex/glm.config.toml` `model_reasoning_effort=max`（16:50:26）vs 目标 `high`；r-08 记录当时为 `high` | GLM 预检、创建终端前停止；未启动错误配置、0 调用 | 负责人确认并恢复 `high`（或正式改目标为 `max`）后，先预检再以 `probe.py --profile glm` 做默认省略实测；未获授权不改全局配置 |
-| GLM 在 `max` 默认下显式 `-c high` 覆盖效果 | **未验证** | 未启动（漂移停止；不把显式覆盖当默认复现） | 未消耗调用 | 若负责人需要显式覆盖路径：先明确授权、在全新终端传 `-m glm-5.3 -c model_reasoning_effort="high"`，逐步核对进程/TUI/原生，并单列为显式重指定 |
-| r-09 控制器启动/解析/比较缺陷（`r09-11b4`、`r09-1af`、`r09-52b`） | **已修复并保留现场** | r-09 原型检查器；非目标配置/模型 | `r09-11b4` 目标未发（0 请求）；`r09-1af`/`r09-52b` 目标实际各 2 轮成功后控制器停止；均未重发 | 已修复并加本地样例；r09-55b 复测通过；旧场保留不追认 |
-| 历史 r-07/r-08 的派发/指南截断/回执等失败 | 报告已记录（已修复） | r-07/r-08 本地原型或 Orca 接口（详见 r-07/r-08 报告） | 不影响本轮配置结论 | r-08 最终场已修复回归通过；保留旧场不追认 |
-| 会话内切换 `/model`、`resume`/`fork`、非默认值 override、实际网络落点、计费 | **未验证** | 本轮范围外/无观测字段 | 只按当前证据下结论 | 另行授权与设计后验证；不得用同值或成功一次推及未测配置 |
-| 模型服务内部自动重试、正式费用、主控 DS 会话按子任务拆分 Token | **缺失/未知** | 原生 rollout 无字段；持续会话累计不可拆分 | 不推断成本优劣 | 需要账单或独立计量能力时另行采集 |
-
-- 未发现目标模型输出失败、身份冲突、Orca 派发失败或原生记录与进程/TUI 不一致；DS 干净场 `agent read` 两次均 `limited=false`，无截断标记。r-08 GLM 两场也 `limited=false`；r-08 DS 最终读取 `limited=true` 的情况已用完整原生记录补核（见 r-08 报告）。
-
-## 四、计量复核（耗时、请求、工具调用、重试、Token、费用）
-
-口径：Token 取原生 `token_usage_record.usage.total_tokens` 按轮求和（含 cached input 与 reasoning output；两者是子集，勿重复加总）；`token_count.total_token_usage` 为会话累计快照，与分轮总数核对。工具调用按原生 `response_item` 的 `function_call` 计数；费用和内部自动重试无字段，标为未知，不做成本推断。
-
-| 现场 / 侧 | 请求数 | 工具调用 | Token | 轮耗时 | 费用 / 重试 |
-|---|---:|---:|---:|---|---|
-| r-09 `r09-55b8b787d71e` DS（干净通过，2 轮） | 2 | 0 | 135,428 | 1,885 + 812 ms | 费用未知；本地重试 0（另见下） |
-| r-09 全部 DS 新终端尝试（含控制器失败 3 场，6 轮） | 6 | 0 | 405,202（input 405,001 / cached 396,800 / output 201 / reasoning 183） | 轮时长见 evidence 第七节 | 费用未知；目标未重发；控制器局部修正后另建新场 |
-| r-09 GLM（当前） | 0 | 0 | 0 | 0（预检停止） | 费用未知；无调用 |
-| r-08 最终场 DS（2 独立轮；41 次响应） | 41 | 40（含 `write_stdin`） | 3,059,647 | 6,460 + 176,680 ms | 费用未知；0 重投 |
-| r-08 最终场 GLM 实施者（3 独立轮；READY+实施+补修） | 7 | 4（查信/写入各 2） | 459,810 | 6,301 + 75,537 + 18,707 ms | 费用未知；各邮件 1 次查信、0 重投 |
-| r-08 最终场 GLM 评审者（2 独立轮；另开进程） | 4 | 2（只读） | 242,722 | 2,346 + 18,675 ms | 费用未知；0 重投 |
-| r-07 成功场 GLM（旧封装，两轮参照） | 4 | 2 | 242,078 | 9,677 + 18,034 ms | 费用未知 |
-
-- **不重复累加**：r-08 报告中的 29 项离线测试、早期探测/失败正式场不计入上表；r-09 新增 405,202 与 r-08/r-07 数字不得相加当作“本阶段总成本”（r-09 DS 任务终端自身跨工单累计也无法按子任务拆分）。若需总账，应分场列示，缺主控 DS 的按子任务拆分口径。
-- 重试口径：目标侧没有重发/重投；r-09 控制器为修复本地检查器缺陷另建了全新 DS 终端场次（不是向旧目标补发）。r-08/r-07 的另建现场重试记录见各自报告；服务内部自动重试未知。
-
-## 五、勾选建议（仅建议；未修改规格/工单）
-
-| 规格/工单条目 | 建议 | 理由 |
-|---|---|---|
-| 第二阶段「配置延续」勾选（`spec.md` 第二阶段） | **暂不勾选完整项**；可记录“DS 已证实；GLM r-08 显式条件已证实，当前默认入口因 Profile 漂移未验证” | 缺 GLM 当前入口默认省略的现场证据；缺证/停止不能算该项通过 |
-| 「工程结论」勾选（`spec.md` 第二阶段交付） | **暂不勾选完整项或仅按子项记录**，待负责人决定是否接受带条件的结论 | r-07/r-08/r-09 已能给出双方控制方式/目标/实值/限制；GLM 当前默认漂移未解除、真人验收未进行 |
-| 「真人验收」勾选（`spec.md` 第二阶段交付） | **保持由负责人亲自决定，不代勾选** | 本节第六部分提供可操作步骤；是否接受与是否继续是负责人的独立决定 |
-| T-01 验收项 1（双方复用/新开四项来源） | 部分满足：DS 满足；GLM 当前默认未满足 | 见 evidence 第九节；GLM 需恢复后补测 |
-| T-01 验收项 2（真实记录 + 本地同值不同来源/漂移测试） | 建议勾选（记录与 30 项测试已交付；失败场保留并说明） | 真实 DS 通过场、GLM 停止场、控制器缺陷场均在 r-09/orca/runs/ 下可核对 |
-| T-01 验收项 3（双方耗时/请求/工具/重试/Token/费用与停止/恢复） | 建议按“已提供，但 GLM 当前默认项开放”记录，不勾完整 | 计量口径与缺失已说明；缺 GLM 当前默认现场 |
-| T-02 本报告交付 | 已交付 `trial/report.md`（只读复核+亲试指南） | 本文件 |
-
-## 六、负责人亲试指南（按已核实入口操作）
-
-> 目标：让负责人亲自判断 V5 配置能否按需选择、实际生效并延续。以下命令均为受管入口模板；**不要**把 r-08 或 r-09 旧终端当作亲试现场，除非负责人明确接受复用旧现场；新亲试必须新建独占终端/标签。若任何时候 `orca` 或系统出现密码弹窗风险，立即暂停并按本节第 4 小节的停止条件请求授权，不读取钥匙串、密码管理器、明文密钥或完整环境。
-
-### 0. 亲试前只读核对（不启动模型）
-
-1. 在项目根核对真实路径、Git 根、唯一工作区：
-   ```sh
-   cd /Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow
-   git rev-parse --show-toplevel
-   orca worktree list --limit 10000 --environment local --json
-   ```
-   预期：Git 根等于项目根；`worktrees` 中该路径只出现一次；记下完整 ID `bf24deb0-...::/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow`。
-2. 只读核对非敏感 Profile 字段（不打印整文件、不碰凭据）：
-   - `~/.codex/ds.config.toml`：预期 `model=deepseek-flash`、`model_provider=ds`、`model_reasoning_effort=high`、`base_url=https://api.deepseek.com`、`wire_api=responses`。
-   - `~/.codex/glm.config.toml`：预期目标 `model=glm-5.3`、`model_provider=glm`、`model_reasoning_effort=high`、`base_url=https://open.bigmodel.cn/api/v1`、`wire_api=responses`。**截至本报告，GLM 当前实值为 `max`（16:50:26 变化），未恢复前不要做下面的 GLM 默认省略步骤（见步骤 2 的阻塞说明）。**
-3. 查看 [evidence.md](../evidence.md) 与 [`r09-55b8b787d71e/record.md`](../orca/runs/r09-55b8b787d71e/record.md) 的字段；本地检查器测试（只读、无网络/Agent）：
-   ```sh
-   cd .changes/02_execution-variability/r-09/prototype
-   python3 -B -m unittest discover -v   # 当前 30 tests OK
-   ```
-
-### 1. Orchestrator `codex-ds`（当前可亲试；与 r-09 已证实路径一致）
-
-1. 创建独占新终端（新标签；`--keep-open` 保留现场；`exec env -u CODEX_HOME` 清除继承的 CODEX_HOME）：
-   ```sh
-   orca terminal create --worktree "id:$WORKTREE_ID" --title "trial-ds-$(date +%H%M%S)" \
-     --command 'exec env -u CODEX_HOME /Users/heli/.local/bin/codex-ds' --keep-open \
-     --environment local --json
-   ```
-   记录回执里的 `handle`、`paneKey`（= `tabId:leafId`）、`incarnationId`、`worktreeId`、`processId`；核对 `terminal list` 只有这个新 handle、标签唯一，没有旧板/重复标签。
-2. 发前锁定身份与配置（不要只看标题/末屏）：
-   - `orca terminal show --terminal <NEW_DS_HANDLE> --environment local --json`：`preview` 应含 `deepseek-flash high` 与原生 UUID；`agentIdentity=codex`、`worktreeId` 与回执一致。
-   - `ps -p <PID> -o command=`：应匹配 `/opt/homebrew/bin/codex -p ds -m deepseek-flash`（未传 `-c`；若你手动传 `-c`，这是显式重指定，不算默认复现）；`orca agent list` 找到该 pane 对应的 Orca session（首轮前可能为空，首轮后注册）。
-   - 不要读取 `CODEX_SWITCH_*` 或系统钥匙串；受管入口自己按需注入。
-3. 发一次无文件 READY 注册（只对唯一全新目标；只有一个 `terminal send`）：
-   ```sh
-   orca terminal send --terminal <NEW_DS_HANDLE> --text '只回复 READY，不操作文件' \
-     --enter --wait-submit 30 --environment local --json
-   ```
-   等待原生 rollout（`~/.codex/sessions/...` 中对应 UUID）出现，核对：
-   - `session_meta`: `model_provider=ds`、`cwd` 项目根、`source=cli`、`thread_source=user`、`originator=codex-tui`、`forked_from_id` 空、`cli_version=0.177.1`；
-   - `turn_context`: `model=deepseek-flash`、`effort=high`；`thread_settings_applied`: `model=deepseek-flash`、`model_provider_id=ds`、`reasoning_effort=high`；`token_usage_record.model` 为 `deepseek-flash`；`task_started/task_complete` 仅 1 轮且终答 `READY`；
-   - `orca agent read <SID>`：`state=done, source=transcript, limited=false`，基线为 `user: 只回复 READY，不操作文件` / `assistant: READY`，无 `… (truncated)` / `... (truncated)`。
-4. 在同一原会话发独立后续轮（不要在发前重设任何配置）：
-   ```sh
-   orca terminal send --terminal <NEW_DS_HANDLE> --text '上一轮你回复了什么？只输出原文，不解释，不操作文件。' \
-     --enter --wait-submit 30 --environment local --json
-   ```
-   发前重核 handle/incarnation/PID/native UUID/TUI 未变；完成后核对原生 `turn_context` 增至 2 条且仍 `deepseek-flash/high`、`thread_settings_applied` 2 条均 `ds/high`、同一 PID/同一原生会话、`task_started/task_complete` 新增 1 个独立 turn（不要用工具调用次数充当轮次）、答复为 `READY`、`orca agent read` 的 `limited` 与截断标记通过。
-5. 新开会话对照（如要亲测“新进程”）：按步骤 1 另建一个**全新标签**的 `codex-ds` 终端（不复用旧 handle/session），只发 READY，核对新 PID/新原生 UUID、首轮前 0 历史、无 fork、四项仍命中目标。不要用 `resume`/`fork` 代替新开。
-
-### 2. Worker `codex-glm`（当前步骤被 Profile 漂移阻塞，先处理再试）
-
-- **当前阻塞**：截至本报告 `~/.codex/glm.config.toml` 的 `model_reasoning_effort=max`，而目标为 `high`。若按默认入口省略 `-c` 启动，将得到 `max`（错误配置），按停止条件**不得启动**。请负责人先选择并完成其一：
-  1. 授权恢复全局 Profile 默认 `model_reasoning_effort = "high"`（之后重跑只读预检确认 `matchesTarget`），或
-  2. 正式确认将 Worker 目标改为 `max`（需同步变更验收目标），或
-  3. 明确授权用显式覆盖做一次“非默认目标”亲试：在全新终端命令中用 `-m glm-5.3 -c model_reasoning_effort="high"`，并把它记为**显式重指定**，不是 Profile 默认复现。
-- 恢复为 `high` 后，GLM 默认入口步骤（与 DS 对等）：
-  1. 创建独占新 GLM 终端：
-     ```sh
-     orca terminal create --worktree "id:$WORKTREE_ID" --title "trial-glm-$(date +%H%M%S)" \
-       --command 'exec env -u CODEX_HOME /Users/heli/.local/bin/codex-glm' --keep-open \
-       --environment local --json
-     ```
-  2. 发前核对回执 `handle/paneKey/incarnation/worktreeId`、新 `codex` PID、命令 `/opt/homebrew/bin/codex -p glm -m glm-5.3`（省略 `-c`）、TUI `glm-5.3 high` 与原生 UUID；发一次 READY（同上模板）；核对 `session_meta.model_provider=glm`、`turn_context` `glm-5.3/high`、`thread_settings` `glm/glm/high`、响应模型 `glm-5.3`、无截断。
-  3. 在同一原会话发独立后续轮（同 DS 提示），核对同 PID/同原生会话、独立轮次 +1、四项逐轮一致。
-  4. 再另开**第二个**全新 GLM 终端（新标签、新 PID、新原生会话、无继承历史），只发 READY，核对四项仍命中；如需临时使用显式 `-c high`，必须在记录中标注为显式重指定，并与默认省略结果分开。
-- 过去已证实的 r-08 条件（显式 `-m glm-5.3 -c high`、当时默认 `high`）可作历史参照，但不能代替当前新场的默认复现。
-
-### 3. 每场应记录与核对的四项目标
-
-| 配置项 | `codex-ds` 目标 | `codex-glm` 目标 | 核对来源（至少两项交叉） |
+| 场次 | 结果 | 身份/进程 | 关键观察 |
 |---|---|---|---|
-| Profile | `ds` | `glm` | 封装 argv `-p`、TUI/原生/Orca 身份 |
-| 模型 ID | `deepseek-flash` | `glm-5.3` | 进程 argv、TUI 状态、原生 `turn_context`、响应 `token_usage_record.model` |
-| 思考强度 | `high` | `high`（当前 Profile 默认已漂移至 `max`） | 进程 argv（是否 `-c`）、TUI、原生 `turn_context.effort`、`thread_settings_applied.reasoning_effort` |
-| 路由 | `ds` / `https://api.deepseek.com` | `glm` / `https://open.bigmodel.cn/api/v1` | 原生 `session_meta.model_provider`、`thread_settings.model_provider_id`、Profile 配置 `base_url`（**不宣称网络落点**） |
+| `r09-769789dc285f-preflight-glm` | 预检记录 `result=ok` | 无终端；0 模型调用 | 当前 GLM 默认 `high`，`plannedCallerArgs=[]`、`expectedFinalArgs=['-p','glm','-m','glm-5.3']`、`sources.effort=profile-default`、`defaultDifference=null`；证明匹配时不生成虚假 `max` 漂移记录 |
+| `r09-9fe061809920` | 控制器误停（保留，不追认） | `term_79f3cf8f-...` / PID `82143` / 原生 `01a2bc00-...` / Orca `808a85ed-...` | 已发送一次 READY；目标实际完成 1 轮 `glm-5.3/high`、1 请求、59,836 Token、0 工具；旧回执校验把 Orca `provider=unsupported` 误判为阻断。未重发、终端保留；随后修正校验 |
+| `r09-93536d0059ba` | **干净通过** | `term_73cbee5a-93d0-4aac-963f-4dcfaaffc60f` / PID `82687` / 原生 `01a2bc01-5732-7232-bc1f-c63a8d770962` / Orca `d559ede0-3f53-44ca-9bef-a8dc08bc81e8` | 标签 `r09-93536d0059ba-glm`；进程 `/opt/homebrew/bin/codex -p glm -m glm-5.3`（无 `-c`）；两轮 READY/回忆均 `READY`、0 工具；2 请求、119,727 Token；Orca `limited=false`、entries 2→4；`forked_from_id=null`；同 PID/原生/Orca session 复用 |
 
-### 4. 停止条件、安全边界与负责人决定
+- `r09-93536d0059ba` 两轮：turn 1 `01a2bc01-5d7d-7503-b6e5-bacf483e6088`（59,836 Token，2,309 ms）；turn 2 `01a2bc01-6d12-7e22-a51c-61fb5f43710a`（59,891 Token，1,783 ms）；累计 `totalTokenUsage=119,727`、2 请求、0 工具、0 重投；费用 `null`（原生无账单栏）。
+- Orca 回执限制：本机 Orca `1.4.320` 返回 `send.accepted=true`、`stages=["input_accepted"]`、`provider="unsupported"`、`observation="unsupported"`，不返回 `turn_started`。记录中明确 `providerReceiptLimited=true`；判定不单凭该字段，而以**精确新增原生轮次 + 完整提示/终答 + Orca transcript**交叉证明；两者冲突或缺失则停，不输出成功。
 
-- **独占新场**：新终端用唯一标签、新工作区映射，不复用旧 handle/incarnation/PID/native session；旧 r-08/r-09 现场只读，不向其补发、不将其代替新亲试。文件类任务若需产物，另建独占空目录且独占新建，拒绝链接/覆盖/越界；配置亲试只需 READY 与后续轮，不写文件。
-- **发前与每轮核对**：`handle`、`paneKey`、`incarnationId`、`worktreeId`、PID/argv、TUI、原生 session/rollout、Orca session 任一漂移、歧义或冲突即停；保留现场，不换目标。
-- **漂移/回退即停**：模型/强度/provider 与目标不一致、出现 GPT 回退、Profile 默认被改（如当前 GLM `max`）、配置来源与预期不符 → 停止，不启动错误配置，不自行改全局配置。
-- **超时不重发**：等待超时只做只读续查原请求；确认终止且阻塞解除前，不另发、不换目标；需要重试时先确认旧请求终止、排除阻塞、重新建独占新场。
-- **凭据边界**：禁止读取钥匙串、密码管理器、明文 API Key、完整环境或调用模型列表接口；只用已确认不会触发密码弹窗的受管入口。出现系统密码弹窗风险、需扩大权限/外部影响或修改全局配置时，暂停相关操作并由负责人给出具体授权。
-- **人工决定**：请负责人分别回答“是否接受配置控制/延续的工程结论”和“是否继续下一阶段/验收”；本报告不代勾选，缺证项保持开放。若接受前希望先解除 GLM 阻塞，按第 2 节恢复条件处理后，再以新场补测并由负责人复核。
+### 3. 离线替身与安全回归
 
-## 七、证据与限制
+在 `r-09/prototype` 执行 `python3 -B -m unittest discover -v` → **55 tests OK**。覆盖：
 
-- 本报告只复核了 r-09 证据与 r-07/r-08 既有脱敏记录/报告；未重跑 r-08 或 r-09 现场，未向任何终端发送消息。所有数字与身份字段均可在 [evidence.md](../evidence.md) 与对应 `record.md`、原生 rollout（路径见 r-09 记录与 r-08 报告）中追溯。
-- 已知证据缺口：r-08 最终场 DS 终端标签未落入 record（只记 handle/incarnation/PID/原生/Orca session，不影响配置结论）；GLM 当前默认省略未验证（Profile 由 `high` 变 `max`，恢复前不得视为通过）；r-09 主控 DS 会话 Token 无法按子任务拆分；费用/内部重试/网络落点缺失。
-- 本报告不构成对 r-07/r-08 旧现场的重验证，不改变 r-07 负责人接受结论，也不替代负责人真人验收。
+- 双方默认 `high` 省略覆盖、默认 `max` 自动加 `-c` 且配置对象/文件不变、默认 `max` + 调用者显式 `high` 通过、错误路由叠加强度差阻断；
+- 替身贯穿预检/启动/两轮/记录，运行中强度失配自动另建场继续、纠正无效 0 发送、错误路由 0 启动；
+- 终端实例换绑、首轮/续轮前插入对话、同 UUID 多原生文件导致受影响发送 0 次；超时不重发；末轮进程消失/WRONG/Orca 缺失/截断/`limited=true` 均不判成功；
+- `orca/runs` 软链到场外时普通运行与预检记录均拒绝、场外无写入、已有内容不变；目录替换检测；新场排他创建、冲突不覆盖；
+- 这些是**本地合成/替身结果**；真实结论只以 `r09-93536d0059ba` 等真实现场为准，默认 `max` 与新场自动纠正未在本轮真跑。
+
+## 三、四项配置 × 三阶段（双方对照）
+
+### A. `codex-ds`
+
+| 阶段 | Profile | 模型 | 强度 | 路由 |
+|---|---|---|---|---|
+| 首次实际轮（r-08 显式 / r-09 默认） | 目标 `ds` → `ds`；入口强制 `-p ds` | `deepseek-flash`；r-08 调用者 `-m`；r-09 **封装注入** | `high`；r-08 调用者 `-c`；r-09 **Profile 默认，无 `-c`** | `ds` / `https://api.deepseek.com`；原生 `model_provider=ds`，Profile 配置 |
+| 原会话复用（同进程同原生会话） | `ds`；未重设 | `deepseek-flash`；逐轮一致 | `high`；逐轮一致 | `ds` / Profile 配置；未重设 |
+| 新开对照（全新进程无恢复） | 新终端强制 `-p ds`；新 PID/原生 UUID | `deepseek-flash`；封装注入 | `high`；Profile 默认；首轮前 0 历史 | `ds`；`session_meta.model_provider=ds`、`forked_from_id=null` |
+
+### B. `codex-glm`
+
+| 阶段 | Profile | 模型 | 强度 | 路由 |
+|---|---|---|---|---|
+| 首次实际轮（r-08 显式 / r-09 当前默认） | 目标 `glm` → `glm`；入口强制 `-p glm` | `glm-5.3`；r-08 调用者 `-m`；r-09 **封装注入** | `high`；r-08 调用者 `-c`；r-09 **Profile 默认，无 `-c`**（当前默认 `high`） | `glm` / `https://open.bigmodel.cn/api/v1`；原生 `model_provider=glm` |
+| 原会话复用（同进程同原生会话） | `glm`；未重设 | `glm-5.3`；逐轮一致 | `high`；逐轮一致 | `glm` / Profile 配置；未重设 |
+| 新开对照（全新进程无恢复） | 新终端强制 `-p glm`；新 PID/原生 UUID | `glm-5.3`；封装注入 | `high`；Profile 默认；首轮前 0 历史 | `glm`；`session_meta.model_provider=glm`、`forked_from_id=null` |
+| 历史停止对照（保留） | `r09-dbd...` 预检，未建终端 | 未启动 | 当时 Profile 记录 `max`，目标 `high`；旧规则停止/0 调用 | 历史事实保留；新规则会自动进程内 `-c`，不手改全局 |
+
+- **自动纠正规则**：只有强度不同才自动加进程级 `-c 'model_reasoning_effort="high"'`，其余字段继续严格核对；如果默认已是 `high` 则省略。若运行中仅强度失配，确认无在途且旧尝试结束后另建独占场次从首轮重验；否则停。**不再要求负责人恢复默认值或逐次批准强度覆盖**。
+- **路由 vs 网络**：表中的路由是 provider 与 Profile `base_url`（由原生 provider 字段和配置核对）；未抓包/查服务端，不能宣称实际网络落点已经核实。
+
+## 四、可执行的自动纠正与亲试复核步骤
+
+### 0. 只读预检（不建终端、不调用模型）
+
+在项目根 `/Users/heli/MyWorkspace/01__Projects/P-011__AutoDevFlow` 执行：
+
+```sh
+python3 -B .changes/02_execution-variability/r-09/prototype/probe.py --preflight --profile glm
+python3 -B .changes/02_execution-variability/r-09/prototype/probe.py --preflight --profile ds
+# 需要留下预检证据（仍不建终端、0 模型调用）：
+python3 -B .changes/02_execution-variability/r-09/prototype/probe.py --preflight-record --profile glm
+```
+
+核对输出 JSON 中的 `status`、`worktreeId`、`launcher.wrappers.<side>.ok`、`profiles.<side>`、`plans.<side>.plan`：
+
+- 默认 `high`：应看到 `plannedCallerArgs=[]`、`expectedFinalArgs=["-p","<side>","-m","<model>"]`、`defaultDifference=null`、`action.kind=omit-optional-override`；
+- 默认 `max`：应看到 `defaultDifference.default="max"`、`action.kind=add-effort-override`、`plannedCallerArgs=["-c","model_reasoning_effort=\"high\""]`；**不要修改 `~/.codex/*.config.toml`**；
+- 路由/入口/模型/目录/身份阻断：`status="stop"`，先看 `blockingReason`，不得启动错误配置。
+
+### 1. 自动执行新场（双方相同）
+
+```sh
+# GLM（当前默认 high，自动省略覆盖；若 Profile 变 max 将自动加 -c）
+python3 -B .changes/02_execution-variability/r-09/prototype/probe.py --profile glm
+# DS 对照（新建独立场次；不会改动旧终端）
+python3 -B .changes/02_execution-variability/r-09/prototype/probe.py --profile ds
+```
+
+脚本会：校验 Git 根/唯一工作区/发起者 → 独占创建 `orca/runs/<run>/record.md` → 经 `exec env -u CODEX_HOME ~/.local/bin/codex-<side>` 新建唯一标签终端 → 核对回执/实例/PID/Harness/TUI/原生 UUID → 发送 READY 与独立回忆轮 → 每轮核对进程/TUI/原生 `session_meta`/`turn_context`/`thread_settings`/响应模型/完整提示与终答/0 工具/Orca `limited` 与截断标记 → 最终按原始绑定复核并写 `complete`。若仅强度失配，自动另建正确场次（旧场保留、不重发）；若纠正仍无效或其他漂移，则记录 `stop` 并保留现场。
+
+### 2. 负责人手工亲试（可选）
+
+如需手工在 Orca 新终端亲试，使用受管入口（不要在旧终端操作）：
+
+```sh
+# 当前默认 high 时（DS/GLM 相同，替换 <side>）
+exec env -u CODEX_HOME /Users/heli/.local/bin/codex-<side>
+
+# 若当前 Profile 默认强度不是 high：只给本次进程自动加，不改全局
+exec env -u CODEX_HOME /Users/heli/.local/bin/codex-<side> -c 'model_reasoning_effort="high"'
+```
+
+发送 READY 与回忆提示各一次；每步复核：进程 argv（`-p`、`-m`、`-c` 与来源）、TUI（`<model> <effort>`）、`session_meta`（`model_provider`、`cwd`、`source=cli`、`thread_source=user`、`originator=codex-tui`、无 fork）、`turn_context`（model/effort/cwd）、`thread_settings_applied`（model/provider/effort）、`token_usage_record.model`、Orca `agent read`（`state=done`、`limited=false`、完整 entries、无 `… (truncated)`/`... (truncated)`、终答 `READY`）。两轮均需准确 `READY` 且 0 工具；原会话复用要求同 PID/同原生 UUID/同 Orca session，新开要求新 PID/新原生 UUID 且首轮前 0 轮、无 fork。**若仅强度不同，按第 1 节自动纠正继续；不要要求负责人改默认文件或逐次批准覆盖。**
+
+### 3. 停止与恢复条件
+
+| 情况 | 动作 | 恢复条件 |
+|---|---|---|
+| 仅默认/运行中强度不同且无其他漂移 | 拦住发送；确认无在途且旧尝试结束后自动新建独占场次、进程级 `-c high`、从首轮重验；保留原场 | 纠正后首轮验证通过即继续；纠正无效停止并保留现场 |
+| 默认文件 mtime/默认强度单独变化 | 重新读结构字段并核实实际 argv/TUI/原生值；不因时间戳或默认强度单独中断 | 实际值仍命中目标则继续；结构/路由/模型变化则停 |
+| Profile/模型/provider/`base_url`/Catalog/入口异常或 GPT 回退 | 预检或发前阻断，不建终端/不发送 | 修复对应真实配置/入口后重新预检；不由强度覆盖掩盖 |
+| 终端实例/回执/PID/原生 UUID/Orca 会话漂移、插入对话/轮次、同 UUID 多原生文件、不可读/在途 | 保留现场，停止受影响路径，不重投 | 只读续查原请求；确认旧尝试结束且阻塞解除后另建新场 |
+| 超时或发送回执歧义 | 只读续查原请求，**绝不重发**；无新增完整轮则停 | 原请求终止且确认无在途后重建新场 |
+| Orca 回执 `provider=unsupported`、终答缺失/截断/`limited=true` | 记录限制；终答缺失/截断/`limited=true` 不判成功，保留现场 | 以精确原生轮 + Orca transcript 复核；修复/重建后才可判通过 |
+| 费用、服务内部重试、网络落点、主控 DS 会话分项 Token | 标未知/未验证，不推断 | 需要时另行采集账单/抓包/独立计量 |
+
+## 五、计量、费用与累计口径（脱敏）
+
+| 现场 | 结果 | 模型请求 | 工具调用 | Token（total） | 轮耗时 | 费用/重试 |
+|---|---|---:|---:|---:|---|---|
+| `r09-769789dc285f-preflight-glm` | 预检记录 | 0 | 0 | 0 | 0 | 费用未知；无调用 |
+| `r09-9fe061809920` | 控制器误停；目标实际 1 轮 READY `high`，不追认 | 1 | 0 | 59,836 | 2,211 ms | 费用未知；0 重发 |
+| `r09-93536d0059ba` | **GLM 当前默认干净通过（2 轮）** | 2 | 0 | 119,727 | 2,309 + 1,783 ms | 费用未知；0 重试/0 重投 |
+| r-09 DS 干净场 `r09-55b8b787d71e`（旧） | 通过 | 2 | 0 | 135,428 | 1,885 + 812 ms | 费用未知 |
+| r-08 最终场 DS（旧） | 显式通过 | 41 | 40 | 3,059,647 | 6,460 + 176,680 ms | 费用未知 |
+| r-08 最终场 GLM 实施者（旧） | 显式通过 | 7 | 4 | 459,810 | 6,301 + 75,537 + 18,707 ms | 费用未知 |
+| r-08 最终场 GLM 评审者（旧） | 显式通过 | 4 | 2 | 242,722 | 2,346 + 18,675 ms | 费用未知 |
+| r-07 GLM（旧封装） | 历史参照 | 4 | 2 | 242,078 | 9,677 + 18,034 ms | 费用未知 |
+
+- 口径：按每轮 `token_usage_record.usage.total_tokens` 求和（cached input 与 reasoning output 是子集，不重复加）；`totalTokenUsage` 为原生 `token_count` 累计快照。费用无币种/单价字段，标 `null`；模型内部自动重试无字段，标未知；本任务无发送重试。旧场与新场分列，不跨场累加；主控 DS 会话跨工单累计无法按子任务拆分，未并入新目标数字。
+
+## 六、负责人决定与保留现场
+
+- **是否接受配置控制/延续的工程结论**：由负责人亲试后独立决定；建议先看 `r09-93536d0059ba`（GLM 当前默认）、`r09-55b8b787d71e`（DS 默认）、`r08-5311a83193dd`（r-08 显式双方）与 55 项本地测试。
+- **是否继续下一阶段/验收**：由负责人另行决定；本报告不代勾选规格或工单，不把模拟结果写成真实生效，不把历史 `r09-dbd...`/`r09-9fe...` 失败场追认为通过。
+- **保留现场**：`r09-dbd...`（历史 max 停止，0 调用）、`r09-9fe...`（T-03 首次控制器误停，保留终端/原生 1 轮）、`r09-935...`（GLM 当前默认通过）、`r09-55b...`（DS 默认通过）、r-08/r-07 旧记录及全部控制器失败记录均未改动；所有新终端 `--keep-open`，不关闭、不重投。
 
 ## 参考
 
-- [r-09 T-01 证据](../evidence.md)
-- [r-08 报告](../../../r-08/prototype/trial/report.md)、[r-08 运行说明](../../../r-08/prototype/README.md)
-- [r-07 报告](../../../r-07/prototype/trial/report.md)、[r-07 profiles 核实](../../../r-07/research/profiles.md)
-- [规格](../../../spec.md)
+- [T-03 工单](../../tickets/T-03-repair-continuity-probe.md)
+- [T-03 证据](../evidence.md)
+- [`r09-93536d0059ba/record.md`](../orca/runs/r09-93536d0059ba/record.md)（GLM 当前默认通过）
+- [`r09-769789dc285f-preflight-glm/record.md`](../orca/runs/r09-769789dc285f-preflight-glm/record.md)（预检记录）
+- [`r09-9fe061809920/record.md`](../orca/runs/r09-9fe061809920/record.md)（首次控制器误停，保留）
+- [`r09-55b8b787d71e/record.md`](../orca/runs/r09-55b8b787d71e/record.md)（DS 默认通过）
+- [`r09-dbd044ba4e0c-glm-stop/record.md`](../orca/runs/r09-dbd044ba4e0c-glm-stop/record.md)（历史 GLM 停止场）
+- r-08 最终场 `../../../r-08/prototype/orca/runs/r08-5311a83193dd/record.md`

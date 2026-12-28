@@ -2,22 +2,26 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import continuity as c
 
 
-def cfg(profile):
+def cfg(profile, effort='high'):
     t = c.TARGETS[profile]
     return {
         'profile': profile,
         'model': t['model'],
-        'model_reasoning_effort': t['effort'],
+        'model_reasoning_effort': effort,
         'model_provider': t['provider'],
-        'model_catalog_json': '/tmp/catalog.json',
+        'model_catalog_json': '/tmp/codex-switch/' + profile + '.json',
         'model_catalog_url': None,
         'providerKeys': [profile],
         'provider': {
@@ -29,6 +33,8 @@ def cfg(profile):
         'hasProfiles': False,
         'hasTopLevelModel': True,
         'configPath': '/tmp/' + profile + '.config.toml',
+        'supportedEfforts': ['low', 'high', 'max'],
+        'catalogError': None,
     }
 
 
@@ -50,6 +56,109 @@ def observed(profile, effort=None, model=None, provider=None, tui=None):
         }],
         'response_models': [model],
     }
+
+
+def native_rows(profile='ds', effort='high', model=None, provider=None):
+    t = c.TARGETS[profile]
+    model = model or t['model']
+    provider = provider or profile
+    parent = 'turn-1'
+    return [
+        {'type': 'session_meta', 'payload': {
+            'id': 'native-1', 'cwd': str(c.ROOT), 'source': 'cli',
+            'model_provider': provider, 'originator': 'codex-tui',
+            'thread_source': 'user'}},
+        {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': parent,
+                                          'root_turn_id': parent, 'started_at': 1}},
+        {'type': 'turn_context', 'payload': {'model': model, 'effort': effort,
+                                             'cwd': str(c.ROOT), 'turn_id': parent}},
+        {'type': 'event_msg', 'payload': {'type': 'thread_settings_applied',
+            'turn_settings': {}, 'thread_settings': {'model': model,
+                'model_provider_id': provider, 'reasoning_effort': effort}}},
+        {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+            'content': [{'text': c.READY_PROMPT}]}},
+        {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+            'content': [{'text': c.READY_REPLY}]}},
+        {'type': 'token_usage_record', 'payload': {'model': model, 'turn_id': parent,
+            'usage': {'total_tokens': 10, 'input_tokens': 9, 'output_tokens': 1}}},
+        {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': parent,
+            'root_turn_id': parent, 'duration_ms': 5,
+            'last_agent_message': 'READY'}},
+    ]
+
+
+class PlanTests(unittest.TestCase):
+    def test_default_matches_omits_optional_override(self):
+        for profile in ('ds', 'glm'):
+            plan = c.build_execution_plan(profile, cfg(profile), [])
+            self.assertTrue(plan['defaultMatched'])
+            self.assertIsNone(plan['defaultDifference'])
+            self.assertEqual(plan['sources']['effort'], 'profile-default')
+            self.assertEqual(plan['plannedCallerArgs'], [])
+            self.assertEqual(plan['action']['kind'], 'omit-optional-override')
+            self.assertNotIn('model_reasoning_effort', ' '.join(plan['expectedFinalArgs']))
+            res = c.evaluate(
+                profile, cfg(profile), observed(profile),
+                final_args=['-p', profile, '-m', c.TARGETS[profile]['model']],
+                caller_args=[])
+            self.assertIsNone(res['defaultDifference'])
+            self.assertEqual(res['sources']['effort'], 'profile-default')
+
+    def test_default_max_adds_process_override_without_mutating_cfg(self):
+        for profile in ('ds', 'glm'):
+            bad = cfg(profile, effort='max')
+            before = copy.deepcopy(bad)
+            plan = c.build_execution_plan(profile, bad, [])
+            self.assertEqual((bad, before), (before, before))
+            self.assertEqual(plan['rawDefaults']['model_reasoning_effort'], 'max')
+            self.assertEqual(plan['defaultDifference']['default'], 'max')
+            self.assertEqual(plan['defaultDifference']['target'], 'high')
+            self.assertEqual(plan['sources']['effort'], 'auto-override')
+            self.assertEqual(plan['action']['kind'], 'add-effort-override')
+            self.assertEqual(plan['plannedCallerArgs'],
+                             ['-c', 'model_reasoning_effort="high"'])
+            self.assertEqual(plan['expectedFinalArgs'],
+                             ['-p', profile, '-m', c.TARGETS[profile]['model'],
+                              '-c', 'model_reasoning_effort="high"'])
+            res = c.evaluate(
+                profile, bad, observed(profile),
+                final_args=plan['expectedFinalArgs'], caller_args=[])
+            self.assertEqual(res['values']['effort'], 'high')
+            self.assertEqual(res['sources']['effort'], 'auto-override')
+            self.assertEqual(res['rawDefaultEffort'], 'max')
+            self.assertEqual(bad, before)
+
+    def test_explicit_high_with_default_max_passes_same_plan(self):
+        # Review regression: default max, explicit high, observed high was rejected.
+        for profile in ('ds', 'glm'):
+            bad = cfg(profile, effort='max')
+            caller = ['-m', c.TARGETS[profile]['model'],
+                      '-c', 'model_reasoning_effort="high"']
+            final = ['-p', profile, *caller]
+            plan = c.build_execution_plan(profile, bad, caller)
+            self.assertEqual(plan['defaultDifference']['default'], 'max')
+            self.assertEqual(plan['sources']['effort'], 'caller-explicit')
+            self.assertEqual(plan['plannedCallerArgs'], caller)
+            res = c.evaluate(profile, bad, observed(profile), final, caller, plan=plan)
+            self.assertEqual(res['sources']['effort'], 'caller-explicit')
+            self.assertEqual(res['values']['effort'], 'high')
+
+    def test_bad_route_still_blocks_even_when_effort_differs(self):
+        bad = cfg('glm', effort='max')
+        bad['provider']['base_url'] = 'https://evil.example'
+        with self.assertRaises(c.Stop):
+            c.build_execution_plan('glm', bad, [])
+
+    def test_bad_catalog_or_unsupported_target_blocks(self):
+        bad = cfg('glm', effort='max')
+        bad['catalogError'] = 'catalog missing'
+        bad['supportedEfforts'] = []
+        with self.assertRaises(c.Stop):
+            c.build_execution_plan('glm', bad, [])
+        bad = cfg('glm', effort='max')
+        bad['supportedEfforts'] = ['low', 'max']
+        with self.assertRaises(c.Stop):
+            c.build_execution_plan('glm', bad, [])
 
 
 class SourceClassificationTests(unittest.TestCase):
@@ -84,10 +193,9 @@ class SourceClassificationTests(unittest.TestCase):
         self.assertEqual(explicit['sources']['model'], 'caller-explicit')
         self.assertEqual(explicit['sources']['effort'], 'caller-explicit')
         self.assertEqual(explicit['callerExplicit'], {'model': True, 'effort': True})
-        # Equal observed values never become evidence of inheritance.
         for res in (default, explicit):
             self.assertNotIn('inherited', set(res['sources'].values()))
-            self.assertNotIn('retained', res['sources'].values())
+            self.assertNotIn('retained', set(res['sources'].values()))
 
     def test_attached_and_long_flags(self):
         p = c.parse_cli_args(['--profile=ds', '-mdeepseek-flash',
@@ -106,6 +214,16 @@ class SourceClassificationTests(unittest.TestCase):
         )
         self.assertEqual(res['sources']['model'], 'caller-explicit')
         self.assertEqual(res['sources']['effort'], 'profile-default')
+
+    def test_caller_wrong_effort_is_replaced_while_other_args_survive(self):
+        caller = ['-m', 'glm-5.3', '-c', 'model_reasoning_effort="max"',
+                  '-c', 'approval_policy="never"']
+        plan = c.build_execution_plan('glm', cfg('glm', effort='max'), caller)
+        self.assertEqual(plan['sources']['effort'], 'auto-override')
+        self.assertIn('-c', plan['plannedCallerArgs'])
+        self.assertIn('approval_policy="never"', ' '.join(plan['plannedCallerArgs']))
+        self.assertNotIn('model_reasoning_effort="max"', ' '.join(plan['plannedCallerArgs']))
+        self.assertIn('model_reasoning_effort="high"', ' '.join(plan['plannedCallerArgs']))
 
     def test_resume_not_accepted_as_new_process_proof(self):
         with self.assertRaises(c.Stop):
@@ -165,11 +283,6 @@ class DriftRejectionTests(unittest.TestCase):
     def test_caller_profile_override(self):
         self.assertRejected(caller_args=['-p', 'glm'])
 
-    def test_profile_config_default_drift(self):
-        bad = cfg('ds')
-        bad['model_reasoning_effort'] = 'low'
-        self.assertRejected(cfg=bad)
-
     def test_explicit_effort_not_matching_observed(self):
         self.assertRejected(
             final_args=['-p', 'ds', '-m', 'deepseek-flash', '-c', 'model_reasoning_effort="low"'],
@@ -227,25 +340,7 @@ class ContinuityTests(unittest.TestCase):
 
 class NativeRowsTests(unittest.TestCase):
     def rows(self, effort='high', model='deepseek-flash', provider='ds'):
-        parent = 'turn-1'
-        return [
-            {'type': 'session_meta', 'payload': {
-                'id': 'native-1', 'cwd': str(c.ROOT), 'source': 'cli',
-                'model_provider': provider, 'originator': 'codex-tui',
-                'thread_source': 'user'}},
-            {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': parent,
-                                              'root_turn_id': parent, 'started_at': 1}},
-            {'type': 'turn_context', 'payload': {'model': model, 'effort': effort,
-                                                 'cwd': str(c.ROOT), 'turn_id': parent}},
-            {'type': 'event_msg', 'payload': {'type': 'thread_settings_applied',
-                'turn_settings': {}, 'thread_settings': {'model': model,
-                    'model_provider_id': provider, 'reasoning_effort': effort}}},
-            {'type': 'token_usage_record', 'payload': {'model': model, 'turn_id': parent,
-                'usage': {'total_tokens': 10, 'input_tokens': 9, 'output_tokens': 1}}},
-            {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': parent,
-                'root_turn_id': parent, 'duration_ms': 5,
-                'last_agent_message': 'READY'}},
-        ]
+        return native_rows('ds', effort=effort, model=model, provider=provider)
 
     def test_turn_parse_and_usage(self):
         rows = self.rows()
@@ -255,6 +350,8 @@ class NativeRowsTests(unittest.TestCase):
         self.assertEqual(turns[0]['responses'], 1)
         self.assertEqual(turns[0]['tokens']['total_tokens'], 10)
         self.assertEqual(turns[0]['reply'], 'READY')
+        self.assertEqual(turns[0]['userMessages'], [c.READY_PROMPT])
+        self.assertEqual(turns[0]['assistantMessages'], ['READY'])
         obs = c.native_observed(rows)
         obs['tui'] = 'deepseek-flash high · main · native-1'
         conf = cfg('ds')
@@ -275,8 +372,6 @@ class NativeRowsTests(unittest.TestCase):
 
     def test_thread_settings_before_task_started_attaches_to_next_turn(self):
         rows = self.rows()
-        # Simulate Codex 0.177.1 shape for turn 2: settings appear right after
-        # the previous task_complete, before the next task_started.
         t2 = 'turn-2'
         rows += [
             {'type': 'event_msg', 'payload': {'type': 'thread_settings_applied',
@@ -286,11 +381,15 @@ class NativeRowsTests(unittest.TestCase):
                                               'root_turn_id': t2, 'started_at': 2}},
             {'type': 'turn_context', 'payload': {'model': 'deepseek-flash', 'effort': 'high',
                                                  'cwd': str(c.ROOT), 'turn_id': t2}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                'content': [{'text': c.FOLLOWUP_PROMPT}]}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                'content': [{'text': 'READY'}]}},
             {'type': 'token_usage_record', 'payload': {'model': 'deepseek-flash', 'turn_id': t2,
                 'usage': {'total_tokens': 12, 'input_tokens': 10, 'output_tokens': 2}}},
             {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': t2,
-                'root_turn_id': t2, 'duration_ms': 6,
-                'last_agent_message': 'READY'}},
+                                              'root_turn_id': t2, 'duration_ms': 6,
+                                              'last_agent_message': 'READY'}},
         ]
         turns = c.turns_from_rows(rows)
         self.assertEqual(len(turns), 2)
@@ -306,6 +405,119 @@ class NativeRowsTests(unittest.TestCase):
             'type': 'thread_settings_applied', 'thread_settings': {'model': 'deepseek-flash'}}}]
         with self.assertRaises(c.Stop):
             c.turns_from_rows(rows)
+
+    def test_checkpoint_rejects_inserted_message_turn_and_inflight(self):
+        base = self.rows()
+        ok = c.verify_native_checkpoint('ds', base, base, 1)
+        self.assertEqual(ok['turnCount'], 1)
+        inserted = copy.deepcopy(base) + [{'type': 'response_item', 'payload': {
+            'type': 'message', 'role': 'user', 'content': [{'text': 'injected'}]}}]
+        with self.assertRaises(c.Stop):
+            c.verify_native_checkpoint('ds', inserted, base, 1)
+        extra_turn = copy.deepcopy(base) + [
+            {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 't2',
+                                                'root_turn_id': 't2'}}]
+        with self.assertRaises(c.Stop):
+            c.verify_native_checkpoint('ds', extra_turn, base, 1)
+        inflight = copy.deepcopy(base) + [
+            {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 't2',
+                                                'root_turn_id': 't2'}}]
+        with self.assertRaises(c.Stop):
+            c.verify_native_checkpoint('ds', inflight, [], 1)
+
+
+class OrcaEvidenceTests(unittest.TestCase):
+    def snap(self, entries, limited=False):
+        return {'state': 'done', 'source': 'transcript', 'limited': limited,
+                'entries': [{'role': r, 'text': t} for r, t in entries]}
+
+    def test_transcript_requires_exact_ready_and_no_truncation(self):
+        ok = self.snap([('user', c.READY_PROMPT), ('assistant', 'READY')])
+        self.assertEqual(c.validate_orca_transcript(ok, 1)['limited'], False)
+        wrong = self.snap([('user', c.READY_PROMPT), ('assistant', 'WRONG')])
+        with self.assertRaises(c.Stop):
+            c.validate_orca_transcript(wrong, 1)
+        truncated = self.snap([('user', c.READY_PROMPT), ('assistant', 'READY … (truncated)')])
+        with self.assertRaises(c.Stop):
+            c.validate_orca_transcript(truncated, 1)
+        limited = self.snap([('user', c.READY_PROMPT), ('assistant', 'READY')], limited=True)
+        with self.assertRaises(c.Stop):
+            c.validate_orca_transcript(limited, 1)
+        missing_final = self.snap([('user', c.READY_PROMPT), ('assistant', 'READY'),
+                                   ('user', c.FOLLOWUP_PROMPT)])
+        with self.assertRaises(c.Stop):
+            c.validate_orca_transcript(missing_final, 2)
+
+    def test_send_receipt_requires_durable_acceptance(self):
+        good = {'send': {'accepted': True, 'prompt': {
+            'requestId': 'req-1', 'stages': ['input_accepted', 'turn_started'],
+            'provider': 'codex', 'observation': 'observed'}}}
+        summary = c.validate_orca_send_receipt(good)
+        self.assertEqual(summary['requestId'], 'req-1')
+        bad = copy.deepcopy(good)
+        bad['send']['accepted'] = False
+        with self.assertRaises(c.Stop):
+            c.validate_orca_send_receipt(bad)
+        no_prompt = {'send': {'accepted': True}}
+        with self.assertRaises(c.Stop):
+            c.validate_orca_send_receipt(no_prompt)
+        legacy = {'send': {'accepted': True, 'prompt': {
+            'requestId': 'unsupported-old-host', 'stages': ['input_accepted'],
+            'provider': 'old-host', 'observation': 'unsupported'}}}
+        summary = c.validate_orca_send_receipt(legacy)
+        self.assertTrue(summary['providerReceiptLimited'])
+        blocked = copy.deepcopy(good)
+        blocked['send']['prompt']['observation'] = 'incarnation_replaced'
+        with self.assertRaises(c.Stop):
+            c.validate_orca_send_receipt(blocked)
+
+
+class SafeRecordTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='r09-safe-')).resolve()
+        self.root = self.tmp / 'root'
+        self.rel = Path('.changes/02_execution-variability/r-09/prototype/orca/runs')
+        (self.root / '.changes/02_execution-variability/r-09/prototype/orca').mkdir(parents=True)
+        self.runs = self.root / self.rel
+        self.outside = self.tmp / 'outside'
+        self.outside.mkdir()
+
+    def test_symlink_escape_rejected_without_outside_write(self):
+        self.runs.symlink_to(self.outside, target_is_directory=True)
+        sentinel = self.outside / 'keep.txt'
+        sentinel.write_text('unchanged')
+        with self.assertRaises(c.Stop):
+            c.SafeRunRecord(self.root, self.rel, 'r09-exclusive')
+        self.assertEqual([p.name for p in self.outside.iterdir()], ['keep.txt'])
+        self.assertEqual(sentinel.read_text(), 'unchanged')
+
+    def test_exclusive_new_scene_and_no_overwrite(self):
+        rec = c.SafeRunRecord(self.root, self.rel, 'r09-exclusive')
+        rec.write({'event': 'one'})
+        rec.close()
+        path = self.runs / 'r09-exclusive' / 'record.md'
+        self.assertEqual(path.read_text(), '{"event": "one"}\n')
+        with self.assertRaises(c.Stop):
+            c.SafeRunRecord(self.root, self.rel, 'r09-exclusive')
+        self.assertEqual(path.read_text(), '{"event": "one"}\n')
+
+    def test_out_of_bounds_run_name_rejected(self):
+        with self.assertRaises(c.Stop):
+            c.SafeRunRecord(self.root, self.rel, '../escape')
+        self.assertFalse((self.tmp / 'escape').exists())
+
+    def test_directory_replacement_detected_before_later_write(self):
+        rec = c.SafeRunRecord(self.root, self.rel, 'r09-exclusive')
+        rec.write({'event': 'one'})
+        moved = self.runs.parent / 'moved-runs'
+        self.runs.rename(moved)
+        self.runs.mkdir()
+        with self.assertRaises(c.Stop):
+            rec.write({'event': 'two'})
+        rec.close()
+        self.assertEqual((moved / 'r09-exclusive' / 'record.md').read_text(),
+                         '{"event": "one"}\n')
+        self.assertFalse((self.runs / 'r09-exclusive').exists())
 
 
 if __name__ == '__main__':
