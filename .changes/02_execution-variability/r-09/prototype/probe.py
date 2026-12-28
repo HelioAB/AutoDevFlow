@@ -972,6 +972,16 @@ class Run:
         return cfg_now
 
     def _guard_before_send(self, attempt, expected_turns):
+        built = self._inspect_checkpoint(attempt, expected_turns)
+        if built.get('effortDrift') is not None:
+            raise built['effortDrift']
+        if attempt['rows'] != built['rows']:
+            attempt['rows'] = built['rows']
+            attempt['nativePath'] = built['nativePath']
+        return built
+
+    def _inspect_checkpoint(self, attempt, expected_turns):
+        """Check the locked scene before either sending or correcting effort."""
         plan = attempt['plan']
         wid = self.pre['worktreeId']
         self._recheck_profile(attempt)
@@ -983,8 +993,11 @@ class Run:
                                not_before=attempt['createdBefore'],
                                forbidden_sessions=attempt['beforeSessions'])
         self._compare_identity(attempt, built, expected_turns)
-        c.verify_native_checkpoint(self.profile, built['rows'], attempt['rows'],
-                                   expected_turns)
+        try:
+            c.verify_native_checkpoint(self.profile, built['rows'], attempt['rows'],
+                                       expected_turns)
+        except c.EffortDrift as exc:
+            built['effortDrift'] = exc
         if expected_turns == 0 and built['nativePath'] is not None:
             c.verify_initial_native(
                 self.profile, built['rows'], built['identity']['nativeSessionId'],
@@ -994,11 +1007,6 @@ class Run:
                     'native rollout missing before follow-up')
         orca_before = self._guard_orca_before_send(attempt, expected_turns)
         built['orcaBeforeSend'] = orca_before
-        if built.get('effortDrift') is not None:
-            raise built['effortDrift']
-        if attempt['rows'] != built['rows']:
-            attempt['rows'] = built['rows']
-            attempt['nativePath'] = built['nativePath']
         return built
 
     def _guard_orca_before_send(self, attempt, expected_turns):
@@ -1199,10 +1207,6 @@ class Run:
                                forbidden_sessions=attempt['beforeSessions'])
         self._compare_identity(attempt, built, expected_turns)
         require(built['rows'] == rows, 'native rows changed during verification')
-        if built.get('effortDrift') is not None:
-            # Wrong-effort rounds are never accepted; a replacement scene starts over.
-            raise built['effortDrift']
-        ev = built['evaluation']
         turn = self._validate_turn_content(expected_turns, turns)
 
         sid, snap, transcript = self._read_orca(attempt, expected_turns)
@@ -1216,6 +1220,16 @@ class Run:
             require(sid == attempt['preOrcaSessionId'],
                     'orca session changed after turn')
         require(sid not in attempt['beforeSessions'], 'orca session reused')
+        # Pin the checked history for the independent pre-correction read.
+        # A wrong-effort turn never advances verifiedTurns or continuation.
+        attempt['identity']['sessionId'] = sid
+        attempt['identity']['harness'] = built['identity'].get('harness')
+        attempt['identity']['cliVersion'] = built['identity'].get('cliVersion')
+        attempt['rows'] = rows
+        attempt['nativePath'] = path
+        attempt['meta'] = built['meta']
+        if built.get('effortDrift') is not None:
+            raise built['effortDrift']
         observed = c.native_observed(rows)
         observed['tui'] = built['preview']
         ev = c.evaluate(self.profile, None, observed,
@@ -1247,12 +1261,6 @@ class Run:
         if expected_turns == 2:
             require(recall is True, 'recall reply mismatch')
 
-        attempt['identity']['sessionId'] = sid
-        attempt['identity']['harness'] = built['identity'].get('harness')
-        attempt['identity']['cliVersion'] = built['identity'].get('cliVersion')
-        attempt['rows'] = rows
-        attempt['nativePath'] = path
-        attempt['meta'] = built['meta']
         attempt['verifiedTurns'] = expected_turns
         attempt['receipts'].append({'turn': expected_turns, **send_summary})
         attempt['turnEvidence'].append({
@@ -1418,39 +1426,6 @@ class Run:
                  cumulativeNote='not added to old r-08/r-09 records')
         return 0
 
-    def _old_attempt_has_inflight(self, attempt):
-        wid = self.pre['worktreeId']
-        path = attempt.get('nativePath')
-        sends = attempt.get('sends', 0)
-        if path is None:
-            if sends > 0:
-                return True
-        else:
-            rows = read_rows(path, strict=True)
-            started, done = c.turn_counts(rows)
-            if started != done or sends > done:
-                return True
-        inv = inventory(wid, attempt['label'])
-        pane = attempt['receipt']['paneKey']
-        sid = inv['sessions'].get(pane)
-        if sid is not None:
-            require(sid not in attempt['beforeSessions'], 'old scene Orca session reused')
-            if attempt.get('preOrcaSessionId') is not None:
-                require(sid == attempt['preOrcaSessionId'],
-                        'old scene Orca session changed')
-            require(list(inv['sessions'].values()).count(sid) == 1,
-                    'old scene Orca session not unique')
-            agent_place(wid, sid, pane)
-            snap = api('agent', 'read', sid)
-            if snap.get('state') != 'done':
-                return True
-            entries = snap.get('entries')
-            require(isinstance(entries, list), 'old scene Orca transcript unreadable')
-            # A safely ended attempt has exactly one prompt/reply pair per send.
-            if len(entries) != 2 * sends:
-                return True
-        return False
-
     def _repair_plan(self, plan, drift):
         if plan['sources']['effort'] != 'profile-default':
             return None
@@ -1491,14 +1466,14 @@ class Run:
                     raise attempt['effortDrift']
                 return self._drive_attempt(attempt)
             except c.EffortDrift as exc:
-                current = self.attempts[-1] if self.attempts else None
-                in_flight = current is not None and self._old_attempt_has_inflight(current)
+                require(self.attempts and self.attempts[-1]['number'] == attempt_no,
+                        'effort correction requires a bound attempt')
+                current = self.attempts[-1]
+                self._inspect_checkpoint(current, current['sends'])
                 self.log('effort_drift', attempt=attempt_no,
-                         detail=exc.summary(), inFlight=bool(in_flight),
+                         detail=exc.summary(), inFlight=False,
                          sends=self.send_count, corrections=self.corrections,
                          plan=c.plan_summary(plan))
-                if in_flight:
-                    raise c.Stop('effort drift with in-flight request; preserved for read-only recheck')
                 require(attempt_no < self.MAX_ATTEMPTS,
                         'effort correction exhausted; preserved original scene')
                 fixed = self._repair_plan(plan, exc)

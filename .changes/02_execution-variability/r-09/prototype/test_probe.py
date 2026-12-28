@@ -625,6 +625,72 @@ class ProbeEndToEndTests(unittest.TestCase):
             self.assertEqual(complete['corrections'], 1)
             self.assertEqual(complete['sources']['effort'], 'auto-override')
 
+    def test_completed_turn_effort_drift_requires_clean_history(self):
+        for turn in (1, 2):
+            for fault in ('extra_input', 'wrong_reply', 'limited', 'orca_wrong',
+                          'late_conflict', 'clean'):
+                if fault == 'extra_input' and turn != 1:
+                    continue
+                with self.subTest(turn=turn, fault=fault), fake_env() as env:
+                    fake = env['fake']
+                    original_rows = fake._turn_rows
+                    original_append = fake.append_turn
+
+                    def drift_rows(term, prompt, reply):
+                        rows = original_rows(term, prompt, reply)
+                        if sum(fake.send_counts.values()) == turn:
+                            for row in rows:
+                                payload = row['payload']
+                                if row['type'] == 'turn_context':
+                                    payload['effort'] = 'max'
+                                if payload.get('type') == 'thread_settings_applied':
+                                    payload['thread_settings']['reasoning_effort'] = 'max'
+                            if fault == 'extra_input':
+                                rows.insert(3, fake._message_row('user', ['OTHER TASK']))
+                        return rows
+
+                    def append(uid, prompt, reply):
+                        if fault == 'wrong_reply' and sum(fake.send_counts.values()) == turn:
+                            reply = 'WRONG'
+                        return original_append(uid, prompt, reply)
+
+                    reads = 0
+
+                    def api(*args):
+                        nonlocal reads
+                        result = fake.api(*args)
+                        if args[:2] == ('agent', 'read') and sum(fake.send_counts.values()) == turn:
+                            reads += 1
+                            if fault == 'limited' or (fault == 'late_conflict' and reads == 2):
+                                result['limited'] = True
+                            if fault == 'orca_wrong':
+                                result['entries'][-1]['text'] = 'WRONG'
+                        return result
+
+                    fake._turn_rows = drift_rows
+                    fake.append_turn = append
+                    run = probe.Run('glm', {}, probe.preflight({}), base=env['base'],
+                                    name='r09-mixed-drift')
+                    try:
+                        with patch.object(probe, 'api', api):
+                            if fault == 'clean':
+                                self.assertEqual(run.run(), 0)
+                            else:
+                                with self.assertRaises(c.Stop) as caught:
+                                    run.run()
+                                self.assertNotIsInstance(caught.exception, c.EffortDrift)
+                                run.stop(str(caught.exception))
+                    finally:
+                        run.close()
+                    events = events_for(env['base'] / 'orca/runs/r09-mixed-drift/record.md')
+                    self.assertEqual([fake.send_counts.get(h, 0) for h in fake.specs],
+                                     [turn, 2] if fault == 'clean' else [turn])
+                    self.assertEqual(run.attempts[0]['verifiedTurns'], turn - 1)
+                    self.assertEqual([e['event'] for e in events if e['event'] in
+                                      ('correction', 'final_guard', 'complete', 'stop')],
+                                     ['correction', 'final_guard', 'complete']
+                                     if fault == 'clean' else ['stop'])
+
     def test_ineffective_correction_never_sends(self):
         with fake_env({'ds': 'high', 'glm': 'high'}) as env:
             fake = env['fake']

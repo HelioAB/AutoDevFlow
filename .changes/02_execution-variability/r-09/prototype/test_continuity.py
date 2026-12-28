@@ -407,6 +407,19 @@ class NativeRowsTests(unittest.TestCase):
         with self.assertRaises(c.Stop):
             c.turns_from_rows(rows)
 
+    def test_trailing_effort_drift_cannot_hide_later_input(self):
+        base = self.rows()
+        rows = base + [{'type': 'event_msg', 'payload': {
+            'type': 'thread_settings_applied', 'thread_settings': {
+                'model': c.TARGETS['ds']['model'], 'model_provider_id': 'ds',
+                'reasoning_effort': 'max'}}}]
+        with self.assertRaises(c.EffortDrift):
+            c.verify_native_checkpoint('ds', rows, base, 1)
+        rows.append({'type': 'response_item', 'payload': {
+            'type': 'message', 'role': 'user', 'content': [{'text': 'OTHER TASK'}]}})
+        with self.assertRaisesRegex(c.Stop, 'native history changed'):
+            c.verify_native_checkpoint('ds', rows, base, 1)
+
     def test_checkpoint_rejects_inserted_message_turn_and_inflight(self):
         base = self.rows()
         ok = c.verify_native_checkpoint('ds', base, base, 1)

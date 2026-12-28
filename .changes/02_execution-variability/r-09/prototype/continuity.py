@@ -870,6 +870,7 @@ def verify_native_checkpoint(profile, rows, baseline_rows, expected_turns):
     baseline_rows = baseline_rows or []
     require(rows[:len(baseline_rows)] == baseline_rows, 'native prefix drift')
     extra = rows[len(baseline_rows):]
+    drift = None
     for row in extra:
         typ = row.get('type')
         p = row.get('payload') or {}
@@ -888,7 +889,7 @@ def verify_native_checkpoint(profile, rows, baseline_rows, expected_turns):
                 require(ts.get('model_provider_id') == profile,
                         'trailing thread_settings provider drift')
                 if ts.get('reasoning_effort') != target['effort']:
-                    raise EffortDrift('trailing thread_settings effort mismatch',
+                    drift = EffortDrift('trailing thread_settings effort mismatch',
                                       scope='thread_settings',
                                       actual=ts.get('reasoning_effort'),
                                       expected=target['effort'])
@@ -909,6 +910,8 @@ def verify_native_checkpoint(profile, rows, baseline_rows, expected_turns):
         trimmed.pop()
     turns = turns_from_rows(trimmed) if trimmed else []
     require(len(turns) == expected_turns, 'native turn count mismatch')
+    if drift is not None:
+        raise drift
     return {'turnCount': len(turns), 'rowCount': len(rows), 'inFlight': False}
 
 
