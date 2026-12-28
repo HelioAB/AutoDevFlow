@@ -8,6 +8,7 @@ command arguments and native rollout records.  Live Orca I/O lives in probe.py.
 from __future__ import annotations
 
 import hashlib
+import datetime
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import re
 import shlex
 import stat
 import tomllib
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[4]
 HOME_CODEX = Path.home() / '.codex'
@@ -132,7 +134,16 @@ def snapshot_profile_config(profile: str, home: Path | None = None):
     """
     base = home or HOME_CODEX
     path = base / (profile + '.config.toml')
-    raw = tomllib.loads(path.read_text())
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        raise Stop(profile + ': config missing') from None
+    except OSError:
+        raise Stop(profile + ': config unreadable') from None
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        raise Stop(profile + ': config invalid') from None
     providers = raw.get('model_providers') or {}
     conn = providers.get(profile) if isinstance(providers, dict) else None
     if not isinstance(conn, dict):
@@ -655,14 +666,12 @@ def validate_observed(profile: str, observed: dict, require_turns=True):
 
     meta = observed.get('session_meta') or {}
     require(meta.get('model_provider') == profile, 'native provider drift')
-    if 'cwd' in meta:
-        require(Path(meta['cwd']).resolve() == ROOT.resolve(), 'native cwd drift')
-    if 'source' in meta:
-        require(meta.get('source') == 'cli', 'native source drift')
-    if 'thread_source' in meta:
-        require(meta.get('thread_source') == 'user', 'native thread_source drift')
-    if 'originator' in meta:
-        require(meta.get('originator') == 'codex-tui', 'native originator drift')
+    require(isinstance(meta.get('cwd'), str) and bool(meta['cwd']),
+            'native cwd missing')
+    require(Path(meta['cwd']).resolve() == ROOT.resolve(), 'native cwd drift')
+    require(meta.get('source') == 'cli', 'native source drift')
+    require(meta.get('thread_source') == 'user', 'native thread_source drift')
+    require(meta.get('originator') == 'codex-tui', 'native originator drift')
     require(not meta.get('forked_from_id'), 'native session is forked')
 
     contexts = observed.get('turn_contexts') or []
@@ -742,21 +751,43 @@ def evaluate(profile, cfg, observed, final_args, caller_args, new_session=True,
     }
 
 
-def validate_orca_send_receipt(result):
-    """Validate the durable Orca prompt-send receipt returned by terminal send."""
+def validate_orca_send_receipt(result, expected_handle, expected_incarnation,
+                               used_request_ids=None):
+    """Validate one Orca send receipt against its bound target and prior requests.
+
+    The local Orca host can return a limited legacy receipt
+    (``input_accepted`` + ``provider=unsupported``).  That limitation is kept in
+    the result and must be cross-checked against native and transcript evidence;
+    it never relaxes handle, incarnation or request-id validation.
+    """
     require(isinstance(result, dict), 'orca send receipt missing')
     send = result.get('send')
     require(isinstance(send, dict), 'orca send receipt missing send object')
     require(send.get('accepted') is True, 'orca send was not accepted')
+    send_handle = send.get('handle')
+    require(isinstance(send_handle, str) and bool(send_handle),
+            'orca send handle missing')
+    require(send_handle == expected_handle, 'orca send handle mismatch')
     prompt = send.get('prompt')
     require(isinstance(prompt, dict), 'orca send durable prompt receipt missing')
     stages = prompt.get('stages')
     require(isinstance(stages, list) and stages, 'orca send stages missing')
-    require(any(s in ('input_accepted', 'turn_started') for s in stages),
-            'orca send did not prove input acceptance')
+    require(all(isinstance(stage, str) and stage for stage in stages),
+            'orca send stages invalid')
+    require(all(not any(marker in stage.lower()
+                        for marker in ('reject', 'fail', 'error', 'cancel'))
+                for stage in stages), 'orca send stage conflict')
+    require('input_accepted' in stages, 'orca send did not prove input acceptance')
+    process_incarnation = prompt.get('processIncarnation')
+    require(isinstance(process_incarnation, str) and bool(process_incarnation),
+            'orca send processIncarnation missing')
+    require(process_incarnation == expected_incarnation,
+            'orca send processIncarnation mismatch')
     request_id = prompt.get('requestId')
-    require(isinstance(request_id, str) and bool(request_id),
+    require(isinstance(request_id, str) and bool(request_id.strip()),
             'orca send requestId missing')
+    if used_request_ids is not None:
+        require(request_id not in used_request_ids, 'orca send requestId duplicated')
     # The local Orca host may return a legacy/unsupported provider receipt while
     # still accepting input.  Record that limitation instead of treating it as a
     # failure; the exact native turn and Orca transcript are verified below.
@@ -771,23 +802,33 @@ def validate_orca_send_receipt(result):
         'provider': provider,
         'providerReceiptLimited': provider in (None, '', 'unsupported', 'old-host'),
         'observation': observation,
-        'processIncarnation': prompt.get('processIncarnation'),
+        'processIncarnation': process_incarnation,
         'generation': prompt.get('generation'),
         'baselineWorkingSequence': prompt.get('baselineWorkingSequence'),
         'bytesWritten': send.get('bytesWritten'),
-        'handle': send.get('handle'),
+        'handle': send_handle,
+        'handleMatch': True,
+        'incarnationMatch': True,
+        'requestIdReused': False,
     }
 
 
 def validate_orca_transcript(snap, turn_index):
-    """Require a complete, non-truncated Orca transcript for the given turn."""
+    """Require a complete, non-truncated Orca transcript for the given turn.
+
+    ``turn_index == 0`` is the pre-send empty-conversation checkpoint for a
+    newly registered Orca session.
+    """
+    require(turn_index in (0, 1, 2), 'unknown Orca transcript turn index')
     require(isinstance(snap, dict), 'orca transcript read missing')
     require(snap.get('state') == 'done', 'orca transcript not done')
     require(snap.get('source') == 'transcript', 'orca transcript source drift')
     limited = snap.get('limited')
     require(limited is False, 'orca transcript limited/truncated')
     entries = snap.get('entries')
-    require(isinstance(entries, list) and entries, 'orca transcript entries missing')
+    require(isinstance(entries, list), 'orca transcript entries missing')
+    if turn_index == 0:
+        require(entries == [], 'orca transcript is not empty')
     for entry in entries:
         require(isinstance(entry, dict), 'orca transcript entry invalid')
         text = entry.get('text')
@@ -797,6 +838,7 @@ def validate_orca_transcript(snap, turn_index):
         if entry.get('role') == 'assistant':
             require(not entry.get('tools'), 'orca READY turn showed tools')
     expected = (
+        [] if turn_index == 0 else
         [('user', READY_PROMPT), ('assistant', READY_REPLY)] if turn_index == 1 else
         [('user', READY_PROMPT), ('assistant', READY_REPLY),
          ('user', FOLLOWUP_PROMPT), ('assistant', READY_REPLY)]
@@ -810,6 +852,8 @@ def validate_orca_transcript(snap, turn_index):
         'source': snap.get('source'),
         'limited': limited,
         'entries': len(entries),
+        'contentDigest': digest_text(json.dumps(entries, ensure_ascii=False,
+                                                sort_keys=True)),
     }
 
 
@@ -830,6 +874,11 @@ def verify_native_checkpoint(profile, rows, baseline_rows, expected_turns):
         typ = row.get('type')
         p = row.get('payload') or {}
         if typ in ('world_state',):
+            continue
+        if typ == 'session_meta' and expected_turns == 0 and not any(
+                r.get('type') == 'session_meta' for r in baseline_rows):
+            # The rollout header may be created between startup observation
+            # and the first send; verify_initial_native validates it next.
             continue
         if typ == 'event_msg' and p.get('type') in ('token_count', 'thread_settings_applied'):
             if p.get('type') == 'thread_settings_applied':
@@ -897,12 +946,157 @@ def verify_new_process(before_pids, before_native_ids, new_pid, new_native_id, m
     }
 
 
+def native_born_timestamp(meta):
+    """Parse a native session_meta timestamp, rejecting missing/invalid values."""
+    raw = meta.get('timestamp') if isinstance(meta, dict) else None
+    require(isinstance(raw, str) and bool(raw), 'native session timestamp missing')
+    try:
+        return datetime.datetime.fromisoformat(
+            raw.replace('Z', '+00:00')).timestamp()
+    except Exception:
+        raise Stop('native session timestamp unreadable') from None
+
+
+def verify_initial_native(profile: str, rows, native_id: str,
+                          min_birth_time=None, root: Path | None = None):
+    """Validate an already-existing zero-turn native rollout before sending."""
+    require(isinstance(rows, list) and bool(rows), 'native rollout empty')
+    project_root = Path(root or ROOT).resolve()
+    meta_rows = [r.get('payload') or {} for r in rows
+                 if isinstance(r, dict) and r.get('type') == 'session_meta']
+    require(len(meta_rows) == 1, 'expected exactly one session_meta')
+    meta = meta_rows[0]
+    require(meta.get('id') == native_id, 'native session id mismatch')
+    require(meta.get('model_provider') == profile, 'native provider drift')
+    require(isinstance(meta.get('cwd'), str) and bool(meta['cwd']),
+            'native cwd missing')
+    require(Path(meta['cwd']).resolve() == project_root,
+            'native cwd drift')
+    require(meta.get('source') == 'cli', 'native source drift')
+    require(meta.get('thread_source') == 'user', 'native thread_source drift')
+    require(meta.get('originator') == 'codex-tui', 'native originator drift')
+    require(not meta.get('forked_from_id'), 'native session is forked')
+    if min_birth_time is not None:
+        require(native_born_timestamp(meta) >= min_birth_time,
+                'native rollout not newly born')
+    for row in rows:
+        typ = row.get('type') if isinstance(row, dict) else None
+        require(typ in ('session_meta', 'world_state'),
+                'extra native content before first send: ' + str(typ))
+    require(turn_counts(rows) == (0, 0), 'native initial turn count not zero')
+    return meta
+
+
 def _message_text(payload):
-    chunks = []
+    return ''.join(_message_blocks(payload))
+
+
+def _message_blocks(payload):
+    blocks = []
     for item in payload.get('content') or []:
         if isinstance(item, dict) and isinstance(item.get('text'), str):
-            chunks.append(item['text'])
-    return ''.join(chunks)
+            blocks.append(item['text'])
+    return blocks
+
+
+def _is_wrapped_startup_block(block: str, tag: str):
+    if not isinstance(block, str):
+        return False
+    normalized = block.replace('\r\n', '\n').strip('\n')
+    return (normalized.startswith('<' + tag + '>\n')
+            and normalized.endswith('\n</' + tag + '>'))
+
+
+def is_startup_developer_block(block: str):
+    """Recognize only the independently identified Codex startup wrappers."""
+    return any(_is_wrapped_startup_block(block, tag) for tag in (
+        'skills_instructions', 'permissions instructions', 'apps_instructions'))
+
+
+def is_startup_user_block(block: str, root: Path | None = None):
+    """Recognize AGENTS.md and environment wrappers, never arbitrary content."""
+    if not isinstance(block, str):
+        return False
+    project_root = Path(root or ROOT).resolve()
+    normalized = block.replace('\r\n', '\n')
+    prefix = '# AGENTS.md instructions for '
+    if normalized.startswith(prefix):
+        rest = normalized[len(prefix):]
+        newline = rest.find('\n')
+        if newline <= 0:
+            return False
+        header_root = rest[:newline].strip()
+        try:
+            if Path(header_root).resolve() != project_root:
+                return False
+        except OSError:
+            return False
+        tail = rest[newline + 1:]
+        if tail.startswith('\n'):
+            tail = tail[1:]
+        return (tail.startswith('<INSTRUCTIONS>\n')
+                and tail.rstrip('\n').endswith('\n</INSTRUCTIONS>'))
+    if normalized.strip().startswith('<environment_context>'):
+        try:
+            node = ET.fromstring(normalized.strip())
+        except ET.ParseError:
+            return False
+        if node.tag != 'environment_context':
+            return False
+        cwd = node.find('cwd')
+        if cwd is None or not isinstance(cwd.text, str) or not cwd.text.strip():
+            return False
+        try:
+            return Path(cwd.text.strip()).resolve() == project_root
+        except OSError:
+            return False
+    return False
+
+
+def validate_turn_messages(turn: dict, expected_turn: int, root: Path | None = None):
+    """Validate the full ordered user/developer inputs and terminal answer."""
+    require(expected_turn in (1, 2), 'unexpected turn number')
+    seq = turn.get('messageSequence')
+    require(isinstance(seq, list) and bool(seq), 'native message sequence missing')
+    if expected_turn == 1:
+        # Only independently recognizable startup wrappers may precede READY.
+        idx = 0
+        while idx < len(seq):
+            message = seq[idx]
+            role = message.get('role')
+            blocks = message.get('blocks') or []
+            if role == 'user' and blocks == [READY_PROMPT]:
+                break
+            if role == 'developer':
+                require(bool(blocks) and all(is_startup_developer_block(b) for b in blocks),
+                        'unexpected developer input before READY')
+            elif role == 'user':
+                require(bool(blocks) and all(is_startup_user_block(b, root) for b in blocks),
+                        'unexpected user input before READY')
+            else:
+                raise Stop('unexpected role before READY prompt: ' + str(role))
+            idx += 1
+        require(idx < len(seq) and seq[idx].get('role') == 'user'
+                and seq[idx].get('blocks') == [READY_PROMPT],
+                'native READY prompt mismatch')
+        rest = seq[idx + 1:]
+        require(bool(rest), 'native final answer missing')
+        require(all(m.get('role') == 'assistant' for m in rest),
+                'unexpected native input after READY prompt')
+    else:
+        require(seq[0].get('role') == 'user'
+                and seq[0].get('blocks') == [FOLLOWUP_PROMPT],
+                'native follow-up prompt mismatch')
+        rest = seq[1:]
+        require(bool(rest), 'native final answer missing')
+        require(all(m.get('role') == 'assistant' for m in rest),
+                'unexpected native input after follow-up prompt')
+    assistant_texts = [''.join(m.get('blocks') or []) for m in seq
+                       if m.get('role') == 'assistant']
+    require(bool(assistant_texts), 'native final answer missing')
+    require(all(text.strip() == READY_REPLY for text in assistant_texts),
+            'native READY reply mismatch')
+    return {'messageCount': len(seq), 'assistantCount': len(assistant_texts)}
 
 
 def turns_from_rows(rows):
@@ -927,6 +1121,8 @@ def turns_from_rows(rows):
                 'id': tid, 'startedAt': p.get('started_at'), 'contexts': [],
                 'threadSettings': list(pending_settings), 'responses': [], 'tools': [],
                 'userMessages': [], 'assistantMessages': [],
+                'userMessageBlocks': [], 'developerMessages': [],
+                'developerMessageBlocks': [], 'messageSequence': [],
                 'complete': None, 'rows': [],
             }
             pending_settings = []
@@ -962,17 +1158,39 @@ def turns_from_rows(rows):
                 'usage': p.get('usage') or {},
             })
         elif typ == 'response_item':
-            if cur is not None:
-                if p.get('type') == 'message':
-                    role = p.get('role')
-                    if role == 'user':
-                        cur['userMessages'].append(_message_text(p))
-                    elif role == 'assistant':
-                        cur['assistantMessages'].append(_message_text(p))
-                elif p.get('type') in ('function_call', 'custom_tool_call',
-                                       'local_shell_call', 'web_search_call'):
-                    cur['tools'].append(p.get('name') or p.get('type'))
-        elif typ in ('world_state', 'event_msg', 'token_usage_record'):
+            require(cur is not None, 'response_item outside turn')
+            item_type = p.get('type')
+            if item_type == 'message':
+                role = p.get('role')
+                blocks = _message_blocks(p)
+                text = ''.join(blocks)
+                require(role in ('user', 'assistant', 'developer'),
+                        'unexpected native message role: ' + str(role))
+                cur['messageSequence'].append({'role': role, 'blocks': blocks})
+                if role == 'user':
+                    cur['userMessages'].append(text)
+                    cur['userMessageBlocks'].append(blocks)
+                elif role == 'assistant':
+                    cur['assistantMessages'].append(text)
+                else:
+                    cur['developerMessages'].append(text)
+                    cur['developerMessageBlocks'].append(blocks)
+            elif item_type in ('function_call', 'custom_tool_call',
+                               'local_shell_call', 'web_search_call'):
+                cur['tools'].append(p.get('name') or item_type)
+            elif item_type in ('reasoning', 'function_call_output',
+                               'custom_tool_call_output'):
+                pass
+            else:
+                raise Stop('unknown native response item: ' + str(item_type))
+        elif typ == 'event_msg':
+            if kind in ('token_count',):
+                pass
+            elif kind == 'item_completed':
+                require(cur is not None, 'item_completed outside turn')
+            else:
+                raise Stop('unknown native event: ' + str(kind))
+        elif typ == 'world_state':
             pass
         else:
             raise Stop('unknown native row type: ' + str(typ))
@@ -1004,7 +1222,12 @@ def turns_from_rows(rows):
             'tokens': totals,
             'tools': t['tools'],
             'userMessages': list(t['userMessages']),
+            'userMessageBlocks': [list(b) for b in t['userMessageBlocks']],
             'assistantMessages': list(t['assistantMessages']),
+            'developerMessages': list(t['developerMessages']),
+            'developerMessageBlocks': [list(b) for b in t['developerMessageBlocks']],
+            'messageSequence': [{'role': m['role'], 'blocks': list(m['blocks'])}
+                                for m in t['messageSequence']],
             'durationMs': t['complete']['durationMs'],
             'timeToFirstTokenMs': t['complete']['timeToFirstTokenMs'],
             'reply': reply,

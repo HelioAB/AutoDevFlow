@@ -10,7 +10,6 @@ No credentials, keychain calls, environment dumps or model-list APIs are used.
 from __future__ import annotations
 
 import argparse
-import datetime
 import json
 import os
 from pathlib import Path
@@ -64,6 +63,15 @@ def git_rev(path):
         return None
 
 
+def code_version():
+    base = Path(__file__).resolve().parent
+    return {
+        'gitRev': git_rev(c.ROOT),
+        'probeSha256': c.sha256_file(base / 'probe.py'),
+        'continuitySha256': c.sha256_file(base / 'continuity.py'),
+    }
+
+
 def tabs(node):
     if isinstance(node, list):
         for child in node:
@@ -80,11 +88,68 @@ def inventory(wid, label):
     data = api('terminal', 'list', '--worktree', 'id:' + wid, '--include-visual-layouts')
     agents = api('agent', 'list')
     require(not data.get('truncated') and not agents.get('truncated'), 'inventory incomplete')
+    terminals = data.get('terminals')
+    require(isinstance(terminals, list), 'terminal inventory missing')
+    handles = []
+    terminal_panes = set()
+    incarnations = set()
+    preview_ids = set()
+    for t in terminals:
+        require(isinstance(t, dict) and isinstance(t.get('handle'), str)
+                and bool(t.get('handle')), 'terminal inventory entry invalid')
+        handles.append(t['handle'])
+        if isinstance(t.get('incarnationId'), str) and t['incarnationId']:
+            incarnations.add(t['incarnationId'])
+        if t.get('tabId') is not None and t.get('leafId') is not None:
+            terminal_panes.add(str(t['tabId']) + ':' + str(t['leafId']))
+        preview = t.get('preview')
+        if isinstance(preview, str):
+            preview_ids.update(c.UUID_RE.findall(preview))
+    require(len(handles) == len(set(handles)), 'duplicate terminal handle in inventory')
+
+    tab_nodes = [t for t in tabs(data.get('visualLayouts'))
+                 if isinstance(t, dict) and isinstance(t.get('tabId'), str)]
+    labels = [t['tabId'] for t in tab_nodes if t.get('title') == label]
+    tab_inventory = [{
+        'tabId': t['tabId'],
+        'titleDigest': c.digest_text(str(t.get('title') or ''))['sha256'],
+    } for t in tab_nodes]
+
+    session_entries = []
+    seen_panes = set()
+    seen_sids = set()
+    agent_panes = set()
+    for a in agents.get('agents') or []:
+        if not isinstance(a, dict) or a.get('worktreeId') != wid or a.get('kind') != 'terminal':
+            continue
+        pane = a.get('paneKey')
+        sid = a.get('orcaSessionId')
+        require(isinstance(pane, str) and bool(pane), 'orca agent pane missing')
+        # Detect duplicate pane/session mappings before building the lookup
+        # dictionary; never let a later dictionary entry overwrite a conflict.
+        require(pane not in seen_panes, 'duplicate orca pane mapping')
+        seen_panes.add(pane)
+        agent_panes.add(pane)
+        if sid is not None:
+            require(isinstance(sid, str) and bool(sid), 'orca session id invalid')
+            require(sid not in seen_sids, 'duplicate orca session mapping')
+            seen_sids.add(sid)
+        session_entries.append({
+            'paneKey': pane,
+            'orcaSessionId': sid,
+            'state': a.get('state'),
+            'agent': a.get('agent'),
+        })
+    sessions = {entry['paneKey']: entry['orcaSessionId'] for entry in session_entries}
     return {
-        'handles': [t['handle'] for t in data['terminals']],
-        'labels': [t['tabId'] for t in tabs(data.get('visualLayouts')) if t.get('title') == label],
-        'sessions': {a['paneKey']: a['orcaSessionId'] for a in agents['agents']
-                     if a.get('worktreeId') == wid and a.get('kind') == 'terminal'},
+        'handles': handles,
+        'labels': labels,
+        'panes': sorted(terminal_panes | agent_panes),
+        'sessions': sessions,
+        'sessionList': session_entries,
+        'tabs': tab_inventory,
+        'incarnations': sorted(incarnations),
+        'previewNativeIds': sorted(preview_ids),
     }
 
 
@@ -255,7 +320,11 @@ def validate_wrapper(profile):
             and Path(parts[1]).name == 'node' and os.access(parts[1], os.X_OK)
             and Path(parts[2]).resolve() == main.resolve()
             and parts[3:] == [profile, '$@'], profile + ': wrapper target drift')
-    return {'ok': True, 'path': str(entry), 'sha256': c.sha256_file(entry),
+    try:
+        digest = c.sha256_file(entry)
+    except OSError:
+        raise c.Stop(profile + ': managed wrapper unreadable') from None
+    return {'ok': True, 'path': str(entry), 'sha256': digest,
             'main': str(main)}
 
 
@@ -264,6 +333,11 @@ def launcher_snapshot():
     main = repo / 'cli/main.mjs'
     args = repo / 'cli/args.mjs'
     require(main.is_file() and args.is_file(), 'managed launcher files missing')
+    try:
+        main_sha = c.sha256_file(main)
+        args_sha = c.sha256_file(args)
+    except OSError:
+        raise c.Stop('managed launcher unreadable') from None
     wrappers = {}
     for p in ('ds', 'glm'):
         try:
@@ -273,14 +347,14 @@ def launcher_snapshot():
     return {
         'repo': str(repo),
         'commit': git_rev(repo),
-        'mainSha256': c.sha256_file(main),
-        'argsSha256': c.sha256_file(args),
+        'mainSha256': main_sha,
+        'argsSha256': args_sha,
         'wrappers': wrappers,
     }
 
 
 def build_identity(wid, handle, pid, plan, label, receipt, expect_turns,
-                   native_required=True):
+                   native_required=True, not_before=None, forbidden_sessions=None):
     """Bind one live target PID/session/process to the creation receipt."""
     profile = plan['profile']
     target = plan['target']
@@ -296,12 +370,16 @@ def build_identity(wid, handle, pid, plan, label, receipt, expect_turns,
             and t.get('leafId') == receipt.get('leafId')
             and pane == receipt.get('paneKey')
             and inv['labels'] == [receipt.get('tabId')]
+            and pane in inv['panes']
             and t.get('connected') is True
             and t.get('agentIdentity') == 'codex'
             and os.path.realpath(t.get('worktreePath') or '') == os.path.realpath(str(c.ROOT)),
             'terminal identity drift')
     require(pid_descends_from(pid, receipt.get('processId')),
             'target Codex PID not bound to terminal')
+    owned = sorted(p for p in all_codex_pids()
+                   if pid_descends_from(p, receipt.get('processId')))
+    require(owned == [pid], 'terminal Codex process ownership drift')
     cmd = ps_command(pid)
     require(bool(cmd), 'target process missing')
     parsed_proc = c.parse_process_command(cmd)
@@ -329,27 +407,39 @@ def build_identity(wid, handle, pid, plan, label, receipt, expect_turns,
     path = native_path(native_id, allow_missing=not native_required)
     rows = []
     meta = {}
-    observed = None
+    evaluation = None
     if path is not None:
         rows = read_rows(path, strict=True)
-        if rows:
+        require(bool(rows), 'native rollout empty')
+        if expect_turns == 0:
+            meta = c.verify_initial_native(
+                profile, rows, native_id, min_birth_time=not_before)
+            observed = c.native_observed(rows)
+            observed['tui'] = preview
+            try:
+                evaluation = c.evaluate(profile, None, observed, final_args,
+                                        plan['callerArgs'], plan=plan,
+                                        require_turns=False)
+            except c.EffortDrift as exc:
+                effort_drifts.append(exc)
+        else:
             observed = c.native_observed(rows)
             meta = observed['session_meta']
             require(meta.get('id') == native_id, 'native session id mismatch')
+            if not_before is not None:
+                require(c.native_born_timestamp(meta) >= not_before,
+                        'native rollout not newly born')
             require(c.turn_counts(rows) == (expect_turns, expect_turns),
                     'native in-flight or turn count mismatch')
             observed['tui'] = preview
             try:
-                c.evaluate(profile, None, observed, final_args,
-                           plan['callerArgs'], plan=plan,
-                           require_turns=bool(expect_turns))
+                evaluation = c.evaluate(profile, None, observed, final_args,
+                                        plan['callerArgs'], plan=plan,
+                                        require_turns=True)
             except c.EffortDrift as exc:
                 effort_drifts.append(exc)
-            if expect_turns:
-                require(len(c.turns_from_rows(rows)) == expect_turns,
-                        'native turn count mismatch')
-        else:
-            require(expect_turns == 0, 'native rollout empty after turn')
+            require(len(c.turns_from_rows(rows)) == expect_turns,
+                    'native turn count mismatch')
     else:
         require(expect_turns == 0, 'native rollout missing after turn')
 
@@ -373,12 +463,15 @@ def build_identity(wid, handle, pid, plan, label, receipt, expect_turns,
         'provider': plan['expectedValues']['provider'],
         'baseUrl': plan['expectedValues']['baseUrl'],
         'agent': t.get('agentIdentity'),
-        'harness': (meta.get('originator') if meta else None) or 'codex-tui',
+        'harness': meta.get('originator') if meta else None,
         'cliVersion': meta.get('cli_version') if meta else None,
     }
     sid = identity['sessionId']
     if sid:
         require(list(inv['sessions'].values()).count(sid) == 1, 'orca session not unique')
+        if forbidden_sessions is not None:
+            require(sid not in forbidden_sessions,
+                    'orca session overlaps a preexisting session')
         agent_place(wid, sid, receipt['paneKey'])
 
     if effort_drifts:
@@ -393,13 +486,8 @@ def build_identity(wid, handle, pid, plan, label, receipt, expect_turns,
             'evaluation': None, 'effortDrift': drift,
         }
 
-    if path is not None and rows:
-        observed = c.native_observed(rows)
-        observed['tui'] = preview
-        ev = c.evaluate(profile, None, observed, final_args, plan['callerArgs'],
-                        plan=plan, require_turns=bool(expect_turns))
-    else:
-        ev = {
+    if evaluation is None:
+        evaluation = {
             'values': dict(plan['expectedValues']),
             'sources': dict(plan['sources']),
             'callerExplicit': dict(plan['callerExplicit']),
@@ -413,7 +501,7 @@ def build_identity(wid, handle, pid, plan, label, receipt, expect_turns,
     return {
         'identity': identity, 'preview': preview, 'rows': rows,
         'nativePath': str(path) if path else None, 'meta': meta,
-        'evaluation': ev, 'effortDrift': None,
+        'evaluation': evaluation, 'effortDrift': None,
     }
 
 
@@ -421,61 +509,61 @@ def _profile_summary(cfg):
     keys = ('profile', 'model', 'model_reasoning_effort', 'model_provider',
             'provider', 'providerKeys', 'hasProfiles', 'hasTopLevelModel',
             'configPath', 'configMtime', 'matchesTarget', 'effortMatchesTarget',
-            'structuralMatch', 'drift', 'supportedEfforts', 'catalogError')
+            'structuralMatch', 'drift', 'supportedEfforts', 'catalogError', 'error')
     out = {k: cfg.get(k) for k in keys}
     out['provider'] = dict(cfg.get('provider') or {})
     return out
 
 
+def _side_report(pre, profile):
+    side = ((pre or {}).get('sides') or {}).get(profile) or {}
+    plan = ((pre or {}).get('plans') or {}).get(profile)
+    shared_ok = bool((((pre or {}).get('shared') or {}).get('ok')))
+    reason = side.get('reason')
+    if reason is None and plan is None:
+        reason = ((pre or {}).get('planErrors') or {}).get(profile)
+    return {
+        'ok': bool(side.get('ok')) and shared_ok,
+        'sideOk': bool(side.get('ok')),
+        'reason': reason,
+        'error': reason,
+        'plan': c.plan_summary(plan) if plan is not None else None,
+        'wrapper': side.get('wrapper'),
+        'configOk': side.get('configOk'),
+        'planOk': side.get('planOk'),
+    }
+
+
 def _plans_report(pre):
-    report = {}
-    for p in ('ds', 'glm'):
-        plan = (pre.get('plans') or {}).get(p)
-        report[p] = {
-            'ok': plan is not None,
-            'plan': c.plan_summary(plan) if plan is not None else None,
-            'error': (pre.get('planErrors') or {}).get(p),
-        }
-    return report
+    return {p: _side_report(pre, p) for p in ('ds', 'glm')}
 
 
 def _preflight_result(pre, selected=None):
-    report = _plans_report(pre)
-    if selected:
-        item = report.get(selected) or {'ok': False, 'error': 'unknown profile', 'plan': None}
-        if not item['ok']:
-            return 'stop', item.get('error') or 'target plan unavailable'
-        wrapper = ((pre.get('launcher') or {}).get('wrappers') or {}).get(selected) or {}
-        if not wrapper.get('ok'):
-            return 'stop', wrapper.get('error') or 'managed wrapper invalid'
+    if not isinstance(pre, dict):
+        return 'stop', 'preflight unavailable'
+    if selected is not None and selected not in ('ds', 'glm'):
+        return 'stop', 'unknown target profile'
+    shared = pre.get('shared') or {}
+    if not shared.get('ok'):
+        errors = [str(e) for e in (shared.get('errors') or []) if e]
+        return 'stop', '; '.join(errors) if errors else 'shared preflight failed'
+    if selected is not None:
+        side = (pre.get('sides') or {}).get(selected) or {}
+        if not side.get('ok'):
+            return 'stop', side.get('reason') or (selected + ': target unavailable')
         return 'ok', None
-    for item in report.values():
-        if not item['ok']:
-            return 'stop', item.get('error') or 'target plan unavailable'
+    failures = []
+    for p in ('ds', 'glm'):
+        side = (pre.get('sides') or {}).get(p) or {}
+        if not side.get('ok'):
+            reason = side.get('reason') or 'target unavailable'
+            failures.append(reason if reason.startswith(p + ':') else p + ': ' + reason)
+    if failures:
+        return 'stop', '; '.join(failures)
     return 'ok', None
 
 
-def preflight(configs, require_profile=None):
-    require(Path.cwd().resolve() == c.ROOT.resolve(), 'cwd is not project root')
-    wid = worktree_id()
-    snaps = {p: c.snapshot_profile_config(p, home=CODEX_HOME) for p in ('ds', 'glm')}
-    configs.update(snaps)
-    plans = {}
-    plan_errors = {}
-    for p in ('ds', 'glm'):
-        try:
-            plans[p] = c.build_execution_plan(p, snaps[p], [])
-        except c.Stop as exc:
-            plans[p] = None
-            plan_errors[p] = str(exc)
-    launcher = launcher_snapshot()
-    if require_profile:
-        require(require_profile in plans, 'unknown target profile')
-        require(plans[require_profile] is not None,
-                plan_errors.get(require_profile, require_profile + ': plan unavailable'))
-        wr = (launcher.get('wrappers') or {}).get(require_profile) or {}
-        require(wr.get('ok') is True, wr.get('error') or 'managed wrapper invalid')
-
+def _check_shared_initiator(wid):
     anc = ancestor_codex()
     require(anc is not None, 'starter is not a codex process tree')
     pid, cmd, parsed = anc
@@ -493,8 +581,9 @@ def preflight(configs, require_profile=None):
     tid = os.environ.get('CODEX_THREAD_ID')
     require(h and tid, 'missing Orca/Codex identity env')
     t = api('terminal', 'show', '--terminal', h)['terminal']
-    require(t.get('agentIdentity') == 'codex' and t.get('worktreeId') == wid,
-            'initiator terminal identity drift')
+    require(t.get('agentIdentity') == 'codex', 'initiator terminal identity drift')
+    if wid is not None:
+        require(t.get('worktreeId') == wid, 'initiator terminal worktree drift')
     preview = t.get('preview') or ''
     ids = c.UUID_RE.findall(preview)
     require(tid in ids, 'initiator terminal UUID drift')
@@ -503,18 +592,103 @@ def preflight(configs, require_profile=None):
     except c.EffortDrift as exc:
         raise c.Stop('initiator TUI effort drift: ' + str(exc))
     return {
+        'handle': h, 'pid': pid, 'command': cmd, 'nativeSessionId': tid,
+        'profile': 'ds', 'model': c.TARGETS['ds']['model'],
+        'worktreeId': t.get('worktreeId'), 'incarnationId': t.get('incarnationId'),
+    }
+
+
+def preflight(configs, require_profile=None):
+    shared_errors = []
+    wid = None
+    try:
+        require(Path.cwd().resolve() == c.ROOT.resolve(), 'cwd is not project root')
+        wid = worktree_id()
+    except c.Stop as exc:
+        shared_errors.append(str(exc))
+
+    launcher = None
+    try:
+        launcher = launcher_snapshot()
+    except c.Stop as exc:
+        shared_errors.append(str(exc))
+
+    initiator = {}
+    try:
+        initiator = _check_shared_initiator(wid)
+    except c.Stop as exc:
+        shared_errors.append(str(exc))
+
+    configs_out = {}
+    plans = {}
+    plan_errors = {}
+    sides = {}
+    for p in ('ds', 'glm'):
+        side_errors = []
+        wrapper = {}
+        try:
+            wrapper = validate_wrapper(p)
+        except c.Stop as exc:
+            wrapper = {'ok': False, 'error': str(exc)}
+            side_errors.append(str(exc))
+        cfg = None
+        try:
+            cfg = c.snapshot_profile_config(p, home=CODEX_HOME)
+        except c.Stop as exc:
+            side_errors.append(str(exc))
+        plan = None
+        if cfg is not None:
+            try:
+                plan = c.build_execution_plan(p, cfg, [])
+            except c.Stop as exc:
+                side_errors.append(str(exc))
+        else:
+            plan_errors[p] = side_errors[0] if side_errors else p + ': config unavailable'
+        if plan is None and p not in plan_errors:
+            plan_errors[p] = side_errors[-1] if side_errors else p + ': plan unavailable'
+        reason = '; '.join(dict.fromkeys(side_errors)) or None
+        sides[p] = {
+            'ok': bool(plan is not None and wrapper.get('ok') is True and reason is None),
+            'reason': reason,
+            'wrapper': wrapper,
+            'configOk': cfg is not None,
+            'planOk': plan is not None,
+        }
+        plans[p] = plan
+        configs_out[p] = cfg if cfg is not None else {
+            'profile': p, 'error': reason or (p + ': config unavailable')}
+
+    configs.update({p: v for p, v in configs_out.items() if not v.get('error')})
+    if launcher is None:
+        launcher = {'repo': str(P004), 'commit': git_rev(P004),
+                    'mainSha256': None, 'argsSha256': None, 'wrappers': {}}
+        for p in ('ds', 'glm'):
+            try:
+                launcher['wrappers'][p] = validate_wrapper(p)
+            except c.Stop as exc:
+                launcher['wrappers'][p] = {'ok': False, 'error': str(exc)}
+    pre = {
         'worktreeId': wid,
-        'configs': snaps,
+        'configs': configs_out,
         'plans': plans,
         'planErrors': plan_errors,
         'launcher': launcher,
-        'initiator': {
-            'handle': h, 'pid': pid, 'command': cmd, 'nativeSessionId': tid,
-            'profile': 'ds', 'model': c.TARGETS['ds']['model'],
-            'worktreeId': wid, 'incarnationId': t.get('incarnationId'),
+        'initiator': initiator,
+        'shared': {
+            'ok': not shared_errors,
+            'errors': shared_errors,
+            'projectRoot': str(c.ROOT),
+            'cwd': str(Path.cwd()),
+            'worktreeId': wid,
         },
+        'sides': sides,
         'orcaVersion': orca_version(),
     }
+    if require_profile is not None:
+        result, reason = _preflight_result(pre, require_profile)
+        if result != 'ok':
+            raise c.Stop(reason or 'preflight failed')
+    return pre
 
 
 class Run:
@@ -528,6 +702,8 @@ class Run:
         self.profile = profile
         self.configs = configs
         self.pre = pre
+        result, reason = _preflight_result(pre, profile)
+        require(result == 'ok', reason or 'selected preflight failed')
         self.plan = (pre.get('plans') or {}).get(profile)
         require(self.plan is not None,
                 (pre.get('planErrors') or {}).get(profile) or 'selected plan missing')
@@ -547,6 +723,7 @@ class Run:
         self.attempts = []
         self.send_count = 0
         self.corrections = 0
+        self.used_request_ids = set()
         self.log('open', run=self.name, path=str(self.store.path), time=self.wall_start,
                  cwd=str(c.ROOT), worktreeId=pre['worktreeId'], profile=profile)
 
@@ -560,6 +737,7 @@ class Run:
 
     def _baseline_fields(self):
         return {
+            'code': code_version(),
             'orcaVersion': self.pre['orcaVersion'],
             'launcher': self.pre['launcher'],
             'profiles': {k: _profile_summary(v) for k, v in self.pre['configs'].items()},
@@ -570,6 +748,29 @@ class Run:
         return shlex.join(['exec', 'env', '-u', 'CODEX_HOME',
                            str(wrapper_path(self.profile)), *plan['plannedCallerArgs']])
 
+    def _known_native_ids(self, inventory_snapshot=None):
+        ids = set()
+        for value in (
+            os.environ.get('CODEX_THREAD_ID'),
+            (self.pre.get('initiator') or {}).get('nativeSessionId'),
+        ):
+            if isinstance(value, str):
+                ids.update(c.UUID_RE.findall(value))
+        for attempt in self.attempts:
+            native_id = (attempt.get('identity') or {}).get('nativeSessionId')
+            if isinstance(native_id, str):
+                ids.update(c.UUID_RE.findall(native_id))
+        base = Path(CODEX_HOME) / 'sessions'
+        if base.is_dir():
+            try:
+                for path in base.rglob('rollout-*.jsonl'):
+                    ids.update(c.UUID_RE.findall(path.name))
+            except OSError:
+                raise c.Stop('native session inventory unreadable')
+        if inventory_snapshot:
+            ids.update(inventory_snapshot.get('previewNativeIds') or [])
+        return ids
+
     def _start_attempt(self, plan, attempt_no, before_pids, before_native):
         wid = self.pre['worktreeId']
         profile = self.profile
@@ -577,10 +778,16 @@ class Run:
         label = self.name + '-' + profile + suffix
         before = inventory(wid, label)
         require(not before['labels'], 'label already in use')
-        before_sessions = set(before['sessions'].values())
+        before_native = set(before_native) | self._known_native_ids(before)
+        before_pids = set(before_pids) | set(all_codex_pids())
+        before_handles = set(before['handles'])
+        before_panes = set(before.get('panes') or [])
+        before_incarnations = set(before.get('incarnations') or [])
+        before_sessions = {sid for sid in before['sessions'].values() if sid is not None}
         self.log('before', attempt=attempt_no, label=label, inventory=before,
-                 pids=sorted(before_pids))
+                 pids=sorted(before_pids), nativeIds=sorted(before_native))
         command = self._command_for(plan)
+        created_before = time.time()
         raw = api('terminal', 'create', '--worktree', 'id:' + wid, '--title', label,
                   '--command', command, '--keep-open')
         terminal = raw['terminal']
@@ -601,16 +808,22 @@ class Run:
                 and receipt['worktreeId'] == wid
                 and isinstance(receipt['processId'], int) and receipt['processId'] > 0,
                 'create receipt identity')
+        require(receipt['handle'] not in before_handles,
+                'create receipt overlaps existing handle')
+        require(receipt['paneKey'] not in before_panes,
+                'create receipt overlaps existing pane')
+        require(receipt['incarnationId'] not in before_incarnations,
+                'create receipt overlaps existing incarnation')
         self.log('created', attempt=attempt_no, receipt=receipt, command=command,
                  callerArgs=plan['callerArgs'], plannedCallerArgs=plan['plannedCallerArgs'],
                  expectedFinalArgs=plan['expectedFinalArgs'], keepOpen=True,
+                 createdBefore=created_before,
                  plan=c.plan_summary(plan))
-        created = time.time()
         state = None
         for _ in range(self.STARTUP_WAIT):
             time.sleep(1)
             after = inventory(wid, label)
-            require(set(after['handles']) - set(before['handles']) == {receipt['handle']}
+            require(set(after['handles']) - before_handles == {receipt['handle']}
                     and after['labels'] == [receipt['tabId']], 'new target inventory drift')
             newp = find_new_pid(before_pids, plan, receipt)
             if not newp:
@@ -632,9 +845,14 @@ class Run:
             require(native_id not in before_native, 'native session reused')
             path = native_path(native_id, allow_missing=True)
             if path is not None:
-                rows0 = read_rows(path, strict=True)
-                if rows0:
-                    require(c.turn_counts(rows0) == (0, 0), 'initial history not clean')
+                try:
+                    rows0 = read_rows(path, strict=True)
+                except c.Stop:
+                    continue
+                if not rows0:
+                    continue
+                c.verify_initial_native(profile, rows0, native_id,
+                                        min_birth_time=created_before)
             try:
                 c.tui_effort(profile, preview)
             except c.Stop:
@@ -643,12 +861,24 @@ class Run:
             if sid:
                 require(sid not in before_sessions, 'orca session reused before first turn')
             state = {'pid': pid, 'cmd': cmd, 'native_id': native_id,
-                     'path': str(path) if path else None, 'createdAt': created,
+                     'path': str(path) if path else None, 'createdAt': created_before,
                      'receipt': receipt, 'sessionId': sid}
             break
         require(state is not None, 'startup timeout; original terminal preserved')
         built = build_identity(wid, receipt['handle'], state['pid'], plan, label,
-                               receipt, expect_turns=0, native_required=False)
+                               receipt, expect_turns=0, native_required=False,
+                               not_before=created_before,
+                               forbidden_sessions=before_sessions)
+        require(built['identity']['pid'] == state['pid']
+                and built['identity']['command'] == state['cmd']
+                and built['identity']['nativeSessionId'] == state['native_id']
+                and built['identity']['handle'] == receipt['handle']
+                and built['identity']['paneKey'] == receipt['paneKey'],
+                'startup observation and binding disagree')
+        if state['sessionId'] is not None:
+            require(built['identity'].get('sessionId') == state['sessionId'],
+                    'startup Orca session binding drift')
+        require(built['nativePath'] == state['path'], 'startup native path drift')
         if built['identity'].get('sessionId') is not None:
             require(built['identity']['sessionId'] not in before_sessions,
                     'orca session reused')
@@ -662,12 +892,19 @@ class Run:
             'identity': built['identity'],
             'rows': built['rows'],
             'meta': built['meta'],
-            'createdAt': state['createdAt'],
+            'createdAt': created_before,
+            'createdBefore': created_before,
+            'before': before,
+            'beforePids': sorted(before_pids),
+            'beforeNative': sorted(before_native),
             'beforeSessions': before_sessions,
             'sends': 0,
             'verifiedTurns': 0,
             'effortDrift': built.get('effortDrift'),
             'prevSnap': None,
+            'preOrcaSessionId': state['sessionId'],
+            'receipts': [],
+            'turnEvidence': [],
         }
         if built.get('effortDrift') is not None:
             self.log('initial_effort_drift', attempt=attempt_no,
@@ -714,9 +951,6 @@ class Run:
         if old.get('sessionId') is not None:
             require(new.get('sessionId') == old['sessionId'],
                     'identity drift during run: sessionId')
-        elif expected_turns == 0:
-            require(new.get('sessionId') is None,
-                    'unexpected Orca session before first turn')
         elif new.get('sessionId') is not None:
             require(new['sessionId'] not in attempt['beforeSessions'],
                     'orca session reused')
@@ -745,16 +979,74 @@ class Run:
         built = build_identity(wid, attempt['receipt']['handle'], attempt['pid'], plan,
                                attempt['label'], attempt['receipt'],
                                expect_turns=expected_turns,
-                               native_required=bool(expected_turns))
+                               native_required=bool(expected_turns),
+                               not_before=attempt['createdBefore'],
+                               forbidden_sessions=attempt['beforeSessions'])
         self._compare_identity(attempt, built, expected_turns)
         c.verify_native_checkpoint(self.profile, built['rows'], attempt['rows'],
                                    expected_turns)
+        if expected_turns == 0 and built['nativePath'] is not None:
+            c.verify_initial_native(
+                self.profile, built['rows'], built['identity']['nativeSessionId'],
+                min_birth_time=attempt['createdBefore'])
+        if expected_turns >= 1:
+            require(built['nativePath'] is not None,
+                    'native rollout missing before follow-up')
+        orca_before = self._guard_orca_before_send(attempt, expected_turns)
+        built['orcaBeforeSend'] = orca_before
         if built.get('effortDrift') is not None:
             raise built['effortDrift']
         if attempt['rows'] != built['rows']:
             attempt['rows'] = built['rows']
             attempt['nativePath'] = built['nativePath']
         return built
+
+    def _guard_orca_before_send(self, attempt, expected_turns):
+        """Read the registered target's live state and full transcript before send."""
+        wid = self.pre['worktreeId']
+        pane = attempt['receipt']['paneKey']
+        inv = inventory(wid, attempt['label'])
+        sid = inv['sessions'].get(pane)
+        if expected_turns == 0:
+            if sid is None:
+                # One deliberate unregistered READY is allowed only when no
+                # native rollout has been created and every other check is fresh.
+                require(attempt.get('nativePath') is None and not attempt.get('rows'),
+                        'native rollout exists without registered Orca session')
+                return {
+                    'registered': False,
+                    'state': None,
+                    'entries': 0,
+                    'allowUnregisteredReady': True,
+                    'nativeRolloutBeforeFirstTurn': False,
+                }
+            require(sid not in attempt['beforeSessions'],
+                    'orca session reused before first turn')
+            require(list(inv['sessions'].values()).count(sid) == 1,
+                    'orca session not unique')
+            agent_place(wid, sid, pane)
+            snap = api('agent', 'read', sid)
+            transcript = c.validate_orca_transcript(snap, 0)
+            if attempt.get('preOrcaSessionId') is not None:
+                require(sid == attempt['preOrcaSessionId'],
+                        'orca session changed before first turn')
+            attempt['preOrcaSessionId'] = sid
+            return {'registered': True, 'sessionId': sid, **transcript}
+
+        require(sid is not None, 'orca session missing before follow-up')
+        locked = attempt['identity'].get('sessionId')
+        require(locked is not None and sid == locked,
+                'orca session not locked before follow-up')
+        require(sid not in attempt['beforeSessions'], 'orca session reused')
+        require(list(inv['sessions'].values()).count(sid) == 1,
+                'orca session not unique')
+        agent_place(wid, sid, pane)
+        snap = api('agent', 'read', sid)
+        transcript = c.validate_orca_transcript(snap, expected_turns)
+        if attempt.get('preOrcaSessionId') is not None:
+            require(sid == attempt['preOrcaSessionId'],
+                    'orca session changed before follow-up')
+        return {'registered': True, 'sessionId': sid, **transcript}
 
     def _wait_turn(self, attempt, expected_turns):
         prefix = attempt['rows']
@@ -789,6 +1081,9 @@ class Run:
                 try:
                     turns = c.turns_from_rows(rows)
                 except c.Stop:
+                    invalid += 1
+                    if invalid >= 3:
+                        raise
                     continue
                 if len(turns) == expected_turns:
                     completed = (rows, turns, str(path))
@@ -802,13 +1097,7 @@ class Run:
 
     def _validate_turn_content(self, expected_turns, turns):
         turn = turns[expected_turns - 1]
-        if expected_turns == 1:
-            require(bool(turn['userMessages'])
-                    and turn['userMessages'][-1] == c.READY_PROMPT,
-                    'native READY prompt mismatch')
-        else:
-            require(turn['userMessages'] == [c.FOLLOWUP_PROMPT],
-                    'native follow-up prompt mismatch')
+        c.validate_turn_messages(turn, expected_turns, root=c.ROOT)
         require(bool(turn['assistantMessages']), 'native final answer missing')
         require(all((msg or '').strip() == c.READY_REPLY
                     for msg in turn['assistantMessages']),
@@ -821,40 +1110,56 @@ class Run:
 
     def _read_orca(self, attempt, expected_turns):
         wid = self.pre['worktreeId']
-        handle = attempt['receipt']['handle']
         pane = attempt['receipt']['paneKey']
         snap = None
         sid = None
-        for _ in range(self.AGENT_WAIT):
+        for index in range(self.AGENT_WAIT):
             inv = inventory(wid, attempt['label'])
             sid = inv['sessions'].get(pane)
             if sid:
                 require(list(inv['sessions'].values()).count(sid) == 1,
                         'orca session not unique')
+                locked = attempt['identity'].get('sessionId')
+                if locked is not None:
+                    require(sid == locked, 'orca session changed')
+                else:
+                    require(sid not in attempt['beforeSessions'],
+                            'orca session reused')
+                if attempt.get('preOrcaSessionId') is not None:
+                    require(sid == attempt['preOrcaSessionId'],
+                            'orca session changed after first turn')
                 agent_place(wid, sid, pane)
                 snap = api('agent', 'read', sid)
                 if snap.get('state') == 'done':
                     break
-            time.sleep(1)
+            if index + 1 < self.AGENT_WAIT:
+                time.sleep(1)
         require(bool(sid) and snap is not None, 'orca session missing after turn')
-        if attempt['identity'].get('sessionId') is None:
-            require(sid not in attempt['beforeSessions'], 'orca session reused')
-        else:
-            require(sid == attempt['identity']['sessionId'], 'orca session changed')
         transcript = c.validate_orca_transcript(snap, expected_turns)
         return sid, snap, transcript
 
-    def _send_and_verify(self, attempt, expected_turns, before_pids, before_native):
+    def _send_and_verify(self, attempt, expected_turns):
         phase = 'ready' if expected_turns == 1 else 'followup'
         prompt = c.READY_PROMPT if expected_turns == 1 else c.FOLLOWUP_PROMPT
         plan = attempt['plan']
         wid = self.pre['worktreeId']
         handle = attempt['receipt']['handle']
-        send_result = api('terminal', 'send', '--terminal', handle,
-                          '--text', prompt, '--enter',
-                          '--wait-submit', str(self.SEND_WAIT_SUBMIT))
+        incarnation = attempt['receipt']['incarnationId']
+        self.log('send_attempt', attempt=attempt['number'], turn=expected_turns,
+                 phase=phase, handle=handle, pid=attempt['pid'],
+                 processIncarnation=incarnation, promptDigest=c.digest_text(prompt))
         self.send_count += 1
         attempt['sends'] += 1
+        try:
+            send_result = api('terminal', 'send', '--terminal', handle,
+                              '--text', prompt, '--enter',
+                              '--wait-submit', str(self.SEND_WAIT_SUBMIT))
+        except Exception as exc:
+            self.log('send_conflict', attempt=attempt['number'], turn=expected_turns,
+                     phase=phase, attempted=True, outcome='uncertain',
+                     reason='orca send request uncertain: ' + type(exc).__name__,
+                     sends=attempt['sends'])
+            raise c.Stop('orca send request uncertain: ' + type(exc).__name__) from None
         send_obj = send_result.get('send') if isinstance(send_result, dict) else None
         prompt_obj = send_obj.get('prompt') if isinstance(send_obj, dict) else None
         self.log('send_receipt_raw', attempt=attempt['number'], turn=expected_turns,
@@ -866,14 +1171,32 @@ class Run:
                  requestId=(prompt_obj or {}).get('requestId') if isinstance(prompt_obj, dict) else None,
                  provider=(prompt_obj or {}).get('provider') if isinstance(prompt_obj, dict) else None,
                  observation=(prompt_obj or {}).get('observation') if isinstance(prompt_obj, dict) else None)
-        send_summary = c.validate_orca_send_receipt(send_result)
+        try:
+            send_summary = c.validate_orca_send_receipt(
+                send_result, handle, incarnation, self.used_request_ids)
+        except c.Stop as exc:
+            accepted = send_obj.get('accepted') if isinstance(send_obj, dict) else None
+            self.log('send_conflict', attempt=attempt['number'], turn=expected_turns,
+                     phase=phase, attempted=True,
+                     outcome='rejected' if accepted is False else 'conflict',
+                     reason=str(exc), sends=attempt['sends'], accepted=accepted,
+                     handlePresent=bool(send_obj.get('handle'))
+                     if isinstance(send_obj, dict) else False,
+                     processIncarnationPresent=bool(prompt_obj.get('processIncarnation'))
+                     if isinstance(prompt_obj, dict) else False,
+                     requestIdPresent=bool(prompt_obj.get('requestId'))
+                     if isinstance(prompt_obj, dict) else False)
+            raise c.Stop('orca send receipt conflict: ' + str(exc)) from None
+        self.used_request_ids.add(send_summary['requestId'])
         self.log('sent', attempt=attempt['number'], turn=expected_turns, phase=phase,
-                 prompt=prompt, receipt=send_summary)
+                 promptDigest=c.digest_text(prompt), receipt=send_summary)
 
         rows, turns, path = self._wait_turn(attempt, expected_turns)
         built = build_identity(wid, handle, attempt['pid'], plan, attempt['label'],
                                attempt['receipt'], expect_turns=expected_turns,
-                               native_required=True)
+                               native_required=True,
+                               not_before=attempt['createdBefore'],
+                               forbidden_sessions=attempt['beforeSessions'])
         self._compare_identity(attempt, built, expected_turns)
         require(built['rows'] == rows, 'native rows changed during verification')
         if built.get('effortDrift') is not None:
@@ -883,6 +1206,16 @@ class Run:
         turn = self._validate_turn_content(expected_turns, turns)
 
         sid, snap, transcript = self._read_orca(attempt, expected_turns)
+        if built['identity'].get('sessionId') is not None:
+            require(sid == built['identity']['sessionId'],
+                    'orca session changed after turn')
+        if attempt['identity'].get('sessionId') is not None:
+            require(sid == attempt['identity']['sessionId'],
+                    'orca session changed after turn')
+        if attempt.get('preOrcaSessionId') is not None:
+            require(sid == attempt['preOrcaSessionId'],
+                    'orca session changed after turn')
+        require(sid not in attempt['beforeSessions'], 'orca session reused')
         observed = c.native_observed(rows)
         observed['tui'] = built['preview']
         ev = c.evaluate(self.profile, None, observed,
@@ -897,14 +1230,11 @@ class Run:
             meta = built['meta']
             require(meta and meta.get('id') == attempt['identity']['nativeSessionId'],
                     'native session_meta missing')
-            born_raw = meta.get('timestamp') or ''
-            try:
-                born = datetime.datetime.fromisoformat(
-                    born_raw.replace('Z', '+00:00')).timestamp()
-            except Exception:
-                raise c.Stop('native session timestamp unreadable')
-            require(born >= attempt['createdAt'] - 2, 'native rollout not newly born')
-            newp = c.verify_new_process(before_pids, before_native,
+            require(c.native_born_timestamp(meta) >= attempt['createdBefore'],
+                    'native rollout not newly born')
+            newp = c.verify_new_process(
+                                        attempt['beforePids'],
+                                        set(attempt['beforeNative']),
                                         attempt['pid'], attempt['identity']['nativeSessionId'],
                                         meta, len(turns))
             cont = {'newProcess': newp}
@@ -924,6 +1254,27 @@ class Run:
         attempt['nativePath'] = path
         attempt['meta'] = built['meta']
         attempt['verifiedTurns'] = expected_turns
+        attempt['receipts'].append({'turn': expected_turns, **send_summary})
+        attempt['turnEvidence'].append({
+            'turn': expected_turns,
+            'turnId': turn['id'],
+            'replyDigest': turn['replyDigest'],
+            'responses': turn['responses'],
+            'tokens': turn['tokens'],
+            'tools': turn['tools'],
+            'turnContext': turn['contexts'],
+            'threadSettings': turn['threadSettings'],
+            'responseModels': turn['responseModels'],
+            'orcaRead': {**transcript, 'sessionId': sid},
+            'receipt': {
+                'requestId': send_summary['requestId'],
+                'handle': send_summary['handle'],
+                'processIncarnation': send_summary['processIncarnation'],
+                'accepted': send_summary['accepted'],
+                'stages': send_summary['stages'],
+                'providerReceiptLimited': send_summary['providerReceiptLimited'],
+            },
+        })
         if expected_turns == 1:
             attempt['prevSnap'] = {
                 'pid': attempt['pid'],
@@ -939,22 +1290,32 @@ class Run:
                  turnContext=turn['contexts'], threadSettings=turn['threadSettings'],
                  responseModels=turn['responseModels'],
                  orcaRead={**transcript, 'sessionId': sid},
+                 receipt=send_summary,
+                 tui={'model': plan['expectedValues']['model'],
+                      'effort': plan['expectedValues']['effort'],
+                      'nativeSessionId': attempt['identity']['nativeSessionId']},
+                 nativeMeta={k: built['meta'].get(k) for k in (
+                     'id', 'model_provider', 'cwd', 'source', 'cli_version',
+                     'originator', 'thread_source', 'timestamp', 'forked_from_id')}
+                 if built['meta'] else None,
                  actualFinalArgs=ev['actualFinalArgs'],
                  rawDefaultEffort=ev['rawDefaultEffort'],
                  defaultDifference=ev['defaultDifference'], action=ev['action'],
                  **cont)
         return built
 
-    def _drive_attempt(self, attempt, before_pids, before_native):
+    def _drive_attempt(self, attempt):
         wid = self.pre['worktreeId']
         for expected_turns in (1, 2):
+            inplace = 0
             while True:
                 try:
                     built = self._guard_before_send(attempt, expected_turns - 1)
                     break
                 except c.EffortDrift as exc:
-                    if self.correction_hook is None:
+                    if self.correction_hook is None or inplace >= 1:
                         raise
+                    inplace += 1
                     self.corrections += 1
                     self.log('correction_attempt', attempt=attempt['number'],
                              beforeTurn=expected_turns, detail=exc.summary(),
@@ -973,10 +1334,17 @@ class Run:
                      model=plan['expectedValues']['model'],
                      effort=plan['expectedValues']['effort'],
                      provider=plan['expectedValues']['provider'],
+                     baseUrl=plan['expectedValues']['baseUrl'],
                      sources=built['evaluation']['sources'],
                      actualFinalArgs=built['evaluation']['actualFinalArgs'],
+                     nativeBeforeSend={
+                         'turns': expected_turns - 1,
+                         'inFlight': False,
+                         'nativePath': attempt.get('nativePath'),
+                     },
+                     orcaBeforeSend=built.get('orcaBeforeSend'),
                      ok=True)
-            self._send_and_verify(attempt, expected_turns, before_pids, before_native)
+            self._send_and_verify(attempt, expected_turns)
 
         # Final independent read-only verification against the original binding.
         self._recheck_profile(attempt)
@@ -984,7 +1352,9 @@ class Run:
         plan = attempt['plan']
         final_built = build_identity(wid, attempt['receipt']['handle'], attempt['pid'], plan,
                                      attempt['label'], attempt['receipt'],
-                                     expect_turns=2, native_required=True)
+                                     expect_turns=2, native_required=True,
+                                     not_before=attempt['createdBefore'],
+                                     forbidden_sessions=attempt['beforeSessions'])
         self._compare_identity(attempt, final_built, 2)
         c.verify_native_checkpoint(self.profile, final_built['rows'], attempt['rows'], 2)
         if final_built.get('effortDrift') is not None:
@@ -995,6 +1365,10 @@ class Run:
         self._validate_turn_content(2, final_turns)
         sid, snap, transcript = self._read_orca(attempt, 2)
         require(sid == attempt['identity']['sessionId'], 'final Orca session drift')
+        require(len(attempt.get('receipts') or []) == 2, 'final receipt count mismatch')
+        require(len(attempt.get('turnEvidence') or []) == 2, 'final turn evidence missing')
+        require(attempt['identity'].get('harness') == 'codex-tui',
+                'native harness drift at final verification')
         ev = final_built['evaluation']
         total = c.last_total_tokens(final_built['rows']) or {}
         self.log('final_guard', attempt=attempt['number'],
@@ -1004,12 +1378,22 @@ class Run:
                  worktreeId=wid, turns=2,
                  matchesOriginalBinding=True, values=ev['values'],
                  sources=ev['sources'], actualFinalArgs=ev['actualFinalArgs'],
+                 tui={'model': plan['expectedValues']['model'],
+                      'effort': plan['expectedValues']['effort'],
+                      'nativeSessionId': attempt['identity']['nativeSessionId']},
+                 nativeMeta={k: final_built['meta'].get(k) for k in (
+                     'id', 'model_provider', 'cwd', 'source', 'cli_version',
+                     'originator', 'thread_source', 'timestamp', 'forked_from_id')},
+                 receipts=list(attempt['receipts']),
+                 turnEvidence=list(attempt['turnEvidence']),
                  orcaRead=transcript, ok=True)
         self.log('complete', status='ok', run=self.name, profile=self.profile,
                  attempts=len(self.attempts), corrections=self.corrections,
                  handle=attempt['receipt']['handle'], pid=attempt['pid'],
+                 processIncarnation=attempt['receipt']['incarnationId'],
                  nativeSessionId=attempt['identity']['nativeSessionId'],
                  sessionId=sid, label=attempt['label'], turns=2,
+                 sendCount=self.send_count,
                  responses=sum(t['responses'] for t in final_turns),
                  responseTokens=sum(t['tokens']['total_tokens'] for t in final_turns),
                  totalTokenUsage=total, fee=None,
@@ -1025,6 +1409,8 @@ class Run:
                  defaultMatched=plan['defaultMatched'],
                  defaultDifference=plan.get('defaultDifference'),
                  action=plan.get('action'),
+                 receipts=list(attempt['receipts']),
+                 turnEvidence=list(attempt['turnEvidence']),
                  orcaRead=transcript,
                  nativePath=str(attempt['nativePath']),
                  nativeSha256=c.sha256_file(attempt['nativePath']),
@@ -1033,12 +1419,37 @@ class Run:
         return 0
 
     def _old_attempt_has_inflight(self, attempt):
+        wid = self.pre['worktreeId']
         path = attempt.get('nativePath')
+        sends = attempt.get('sends', 0)
         if path is None:
-            return attempt.get('sends', 0) > 0
-        rows = read_rows(path, strict=True)
-        started, done = c.turn_counts(rows)
-        return started != done or attempt.get('sends', 0) > done
+            if sends > 0:
+                return True
+        else:
+            rows = read_rows(path, strict=True)
+            started, done = c.turn_counts(rows)
+            if started != done or sends > done:
+                return True
+        inv = inventory(wid, attempt['label'])
+        pane = attempt['receipt']['paneKey']
+        sid = inv['sessions'].get(pane)
+        if sid is not None:
+            require(sid not in attempt['beforeSessions'], 'old scene Orca session reused')
+            if attempt.get('preOrcaSessionId') is not None:
+                require(sid == attempt['preOrcaSessionId'],
+                        'old scene Orca session changed')
+            require(list(inv['sessions'].values()).count(sid) == 1,
+                    'old scene Orca session not unique')
+            agent_place(wid, sid, pane)
+            snap = api('agent', 'read', sid)
+            if snap.get('state') != 'done':
+                return True
+            entries = snap.get('entries')
+            require(isinstance(entries, list), 'old scene Orca transcript unreadable')
+            # A safely ended attempt has exactly one prompt/reply pair per send.
+            if len(entries) != 2 * sends:
+                return True
+        return False
 
     def _repair_plan(self, plan, drift):
         if plan['sources']['effort'] != 'profile-default':
@@ -1069,17 +1480,16 @@ class Run:
         self.log('baseline', **self._baseline_fields(),
                  plan=c.plan_summary(plan))
         self.log('initiator', **pre['initiator'])
-        before_pids = set(all_codex_pids())
-        before_native = {os.environ.get('CODEX_THREAD_ID', '')}
-        before_native.update(pre.get('beforeNativeIds') or [])
         attempt_no = 1
         while True:
             try:
+                before_pids = set(all_codex_pids())
+                before_native = self._known_native_ids()
                 attempt = self._start_attempt(plan, attempt_no, before_pids, before_native)
                 self.attempts.append(attempt)
                 if attempt.get('effortDrift') is not None:
                     raise attempt['effortDrift']
-                return self._drive_attempt(attempt, before_pids, before_native)
+                return self._drive_attempt(attempt)
             except c.EffortDrift as exc:
                 current = self.attempts[-1] if self.attempts else None
                 in_flight = current is not None and self._old_attempt_has_inflight(current)
@@ -1148,6 +1558,7 @@ def _open_preflight_store(profile, base=None, name=None):
 
 
 def _write_preflight_record(store, name, pre, profile):
+    pre = pre or {}
     start = time.time()
     store.write({'event': 'open', 'elapsed': 0.0, 'time': start, 'run': name,
                  'path': str(store.path), 'cwd': str(c.ROOT),
@@ -1155,6 +1566,7 @@ def _write_preflight_record(store, name, pre, profile):
                  'kind': 'preflight-record'})
     if pre:
         store.write({'event': 'baseline', 'elapsed': 0.0, 'time': 0.0,
+                     'code': code_version(),
                      'orcaVersion': pre.get('orcaVersion'),
                      'launcher': pre.get('launcher'),
                      'profiles': {k: _profile_summary(v)
@@ -1168,6 +1580,8 @@ def _write_preflight_record(store, name, pre, profile):
                  'selectedProfile': profile,
                  'result': result,
                  'blockingReason': reason,
+                 'shared': (pre or {}).get('shared'),
+                 'sides': _plans_report(pre) if pre else None,
                  'plans': _plans_report(pre) if pre else None})
     if result != 'ok':
         store.write({'event': 'stop', 'elapsed': 0.0, 'time': 0.0,
@@ -1178,32 +1592,34 @@ def _write_preflight_record(store, name, pre, profile):
     return result, reason
 
 
-def record_preflight(profile=None, base=None, name=None):
+def record_preflight(profile=None, base=None, name=None, pre=None):
     """Write a preflight record through the same safe exclusive path as runs."""
     store, run_name = _open_preflight_store(profile, base=base, name=name)
-    pre = None
-    pre_error = None
-    configs = {}
     try:
-        try:
-            pre = preflight(configs, require_profile=None)
-        except c.Stop as exc:
-            pre_error = str(exc)
-        if pre_error is not None:
-            store.write({'event': 'open', 'elapsed': 0.0, 'time': time.time(),
-                         'run': run_name, 'path': str(store.path), 'cwd': str(c.ROOT),
-                         'profile': profile or 'all', 'kind': 'preflight-record'})
-            store.write({'event': 'preflight', 'elapsed': 0.0, 'time': 0.0,
-                         'terminalCreated': False, 'modelCalls': 0,
-                         'selectedProfile': profile, 'result': 'stop',
-                         'blockingReason': pre_error, 'plans': None})
-            store.write({'event': 'stop', 'elapsed': 0.0, 'time': 0.0,
-                         'status': 'stop', 'run': run_name, 'profile': profile or 'all',
-                         'reason': pre_error, 'terminalCreated': False, 'modelCalls': 0})
-            return {'status': 'stop', 'run': run_name, 'reason': pre_error}
+        if pre is None:
+            try:
+                pre = preflight({}, require_profile=None)
+            except c.Stop as exc:
+                pre = {
+                    'worktreeId': None,
+                    'configs': {},
+                    'plans': {},
+                    'planErrors': {},
+                    'launcher': {'wrappers': {}},
+                    'initiator': {},
+                    'orcaVersion': orca_version(),
+                    'shared': {'ok': False, 'errors': [str(exc)]},
+                    'sides': {},
+                }
         result, reason = _write_preflight_record(store, run_name, pre, profile)
-        return {'status': result, 'run': run_name, 'reason': reason,
-                'plans': _plans_report(pre)}
+        return {
+            'status': result,
+            'run': run_name,
+            'reason': reason,
+            'shared': pre.get('shared'),
+            'sides': _plans_report(pre),
+            'plans': _plans_report(pre),
+        }
     finally:
         store.close()
 
@@ -1214,11 +1630,14 @@ def _preflight_public(pre, profile):
         'status': result,
         'selectedProfile': profile,
         'blockingReason': reason,
-        'worktreeId': pre['worktreeId'],
-        'orcaVersion': pre['orcaVersion'],
-        'launcher': pre['launcher'],
-        'initiator': pre['initiator'],
-        'profiles': {k: _profile_summary(v) for k, v in pre['configs'].items()},
+        'shared': pre.get('shared'),
+        'sides': _plans_report(pre),
+        'worktreeId': pre.get('worktreeId'),
+        'orcaVersion': pre.get('orcaVersion'),
+        'launcher': pre.get('launcher'),
+        'initiator': pre.get('initiator') or {},
+        'profiles': {k: _profile_summary(v)
+                     for k, v in (pre.get('configs') or {}).items()},
         'plans': _plans_report(pre),
     }
 
@@ -1265,14 +1684,22 @@ def main():
         return 2
     result, reason = _preflight_result(pre, args.profile)
     if result != 'ok':
+        record_run = None
+        record_error = None
         try:
-            rec = record_preflight(profile=args.profile)
+            rec = record_preflight(profile=args.profile, pre=pre)
+            record_run = rec.get('run')
             rec_reason = rec.get('reason') or reason
         except c.Stop as exc:
-            rec_reason = str(exc)
-        print(json.dumps({'status': 'stop', 'stage': 'preflight',
-                          'profile': args.profile, 'reason': rec_reason},
-                         ensure_ascii=False))
+            record_error = str(exc)
+            rec_reason = reason
+        out = {'status': 'stop', 'stage': 'preflight',
+               'profile': args.profile, 'reason': rec_reason}
+        if record_run:
+            out['run'] = record_run
+        if record_error:
+            out['recordError'] = record_error
+        print(json.dumps(out, ensure_ascii=False))
         return 2
     try:
         run = Run(args.profile, configs, pre)

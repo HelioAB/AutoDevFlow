@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import json
 import os
 import sys
@@ -425,6 +426,63 @@ class NativeRowsTests(unittest.TestCase):
         with self.assertRaises(c.Stop):
             c.verify_native_checkpoint('ds', inflight, [], 1)
 
+    def test_turn_messages_accept_verified_startup_context_only(self):
+        rows = self.rows()
+        seq = [
+            {'role': 'developer', 'blocks': [
+                '<skills_instructions>\n## Skills\nsample\n</skills_instructions>',
+                '<permissions instructions>\nrun sandbox\n</permissions instructions>',
+                '<apps_instructions>\napps\n</apps_instructions>',
+            ]},
+            {'role': 'user', 'blocks': [
+                f'# AGENTS.md instructions for {c.ROOT}\n\n<INSTRUCTIONS>\n'
+                'same project instructions\n</INSTRUCTIONS>',
+                f'<environment_context>\n  <cwd>{c.ROOT}</cwd>\n</environment_context>',
+            ]},
+            {'role': 'user', 'blocks': [c.READY_PROMPT]},
+            {'role': 'assistant', 'blocks': [c.READY_REPLY]},
+        ]
+        turn = {'messageSequence': seq}
+        self.assertEqual(c.validate_turn_messages(turn, 1)['assistantCount'], 1)
+
+        bad = copy.deepcopy(seq)
+        bad.insert(2, {'role': 'user', 'blocks': ['OTHER TASK']})
+        with self.assertRaises(c.Stop):
+            c.validate_turn_messages({'messageSequence': bad}, 1)
+
+        bad = copy.deepcopy(seq)
+        bad[1]['blocks'][0] += '\nOTHER TASK'
+        with self.assertRaises(c.Stop):
+            c.validate_turn_messages({'messageSequence': bad}, 1)
+
+        bad = copy.deepcopy(seq)
+        bad.insert(3, {'role': 'user', 'blocks': ['OTHER TASK']})
+        with self.assertRaises(c.Stop):
+            c.validate_turn_messages({'messageSequence': bad}, 1)
+
+    def test_response_item_outside_turn_is_not_silently_dropped(self):
+        rows = self.rows() + [{'type': 'response_item', 'payload': {
+            'type': 'message', 'role': 'user', 'content': [{'text': 'OTHER TASK'}]}}]
+        with self.assertRaises(c.Stop):
+            c.turns_from_rows(rows)
+
+    def test_initial_native_checks_birth_empty_and_extra_content(self):
+        rows = self.rows()[:1]
+        rows[0]['payload']['timestamp'] = '2026-12-28T00:00:10Z'
+        born = datetime.datetime.fromisoformat(
+            '2026-12-28T00:00:10+00:00').timestamp()
+        c.verify_initial_native('ds', rows, 'native-1',
+                                min_birth_time=born - 1)
+        with self.assertRaises(c.Stop):
+            c.verify_initial_native('ds', rows, 'native-1',
+                                    min_birth_time=born + 1)
+        with self.assertRaises(c.Stop):
+            c.verify_initial_native('ds', [], 'native-1')
+        extra = copy.deepcopy(rows) + [{'type': 'response_item', 'payload': {
+            'type': 'message', 'role': 'user', 'content': [{'text': 'OTHER TASK'}]}}]
+        with self.assertRaises(c.Stop):
+            c.verify_initial_native('ds', extra, 'native-1')
+
 
 class OrcaEvidenceTests(unittest.TestCase):
     def snap(self, entries, limited=False):
@@ -432,6 +490,15 @@ class OrcaEvidenceTests(unittest.TestCase):
                 'entries': [{'role': r, 'text': t} for r, t in entries]}
 
     def test_transcript_requires_exact_ready_and_no_truncation(self):
+        empty = self.snap([])
+        self.assertEqual(c.validate_orca_transcript(empty, 0)['entries'], 0)
+        working = copy.deepcopy(empty)
+        working['state'] = 'working'
+        with self.assertRaises(c.Stop):
+            c.validate_orca_transcript(working, 0)
+        extra = self.snap([('user', 'OTHER TASK')])
+        with self.assertRaises(c.Stop):
+            c.validate_orca_transcript(extra, 0)
         ok = self.snap([('user', c.READY_PROMPT), ('assistant', 'READY')])
         self.assertEqual(c.validate_orca_transcript(ok, 1)['limited'], False)
         wrong = self.snap([('user', c.READY_PROMPT), ('assistant', 'WRONG')])
@@ -449,27 +516,52 @@ class OrcaEvidenceTests(unittest.TestCase):
             c.validate_orca_transcript(missing_final, 2)
 
     def test_send_receipt_requires_durable_acceptance(self):
-        good = {'send': {'accepted': True, 'prompt': {
-            'requestId': 'req-1', 'stages': ['input_accepted', 'turn_started'],
-            'provider': 'codex', 'observation': 'observed'}}}
-        summary = c.validate_orca_send_receipt(good)
+        good = {'send': {
+            'accepted': True, 'handle': 'term_1', 'bytesWritten': 12,
+            'prompt': {
+                'requestId': 'req-1', 'stages': ['input_accepted', 'turn_started'],
+                'provider': 'codex', 'observation': 'observed',
+                'processIncarnation': 'inc_1'}}}
+        summary = c.validate_orca_send_receipt(good, 'term_1', 'inc_1', set())
         self.assertEqual(summary['requestId'], 'req-1')
+        self.assertTrue(summary['handleMatch'])
+        self.assertTrue(summary['incarnationMatch'])
+        with self.assertRaises(c.Stop):
+            c.validate_orca_send_receipt(good, 'term_1', 'inc_1', {'req-1'})
         bad = copy.deepcopy(good)
         bad['send']['accepted'] = False
         with self.assertRaises(c.Stop):
-            c.validate_orca_send_receipt(bad)
+            c.validate_orca_send_receipt(bad, 'term_1', 'inc_1', set())
         no_prompt = {'send': {'accepted': True}}
         with self.assertRaises(c.Stop):
-            c.validate_orca_send_receipt(no_prompt)
+            c.validate_orca_send_receipt(no_prompt, 'term_1', 'inc_1', set())
+        for field, value in (('handle', 'term_other'),):
+            wrong = copy.deepcopy(good)
+            wrong['send'][field] = value
+            with self.assertRaises(c.Stop):
+                c.validate_orca_send_receipt(wrong, 'term_1', 'inc_1', set())
+        wrong = copy.deepcopy(good)
+        wrong['send']['prompt']['processIncarnation'] = 'inc_other'
+        with self.assertRaises(c.Stop):
+            c.validate_orca_send_receipt(wrong, 'term_1', 'inc_1', set())
+        missing = copy.deepcopy(good)
+        missing['send']['prompt']['requestId'] = '  '
+        with self.assertRaises(c.Stop):
+            c.validate_orca_send_receipt(missing, 'term_1', 'inc_1', set())
+        no_accept_stage = copy.deepcopy(good)
+        no_accept_stage['send']['prompt']['stages'] = ['turn_started']
+        with self.assertRaises(c.Stop):
+            c.validate_orca_send_receipt(no_accept_stage, 'term_1', 'inc_1', set())
         legacy = {'send': {'accepted': True, 'prompt': {
             'requestId': 'unsupported-old-host', 'stages': ['input_accepted'],
-            'provider': 'old-host', 'observation': 'unsupported'}}}
-        summary = c.validate_orca_send_receipt(legacy)
+            'provider': 'old-host', 'observation': 'unsupported',
+            'processIncarnation': 'inc_1'}, 'handle': 'term_1'}}
+        summary = c.validate_orca_send_receipt(legacy, 'term_1', 'inc_1', set())
         self.assertTrue(summary['providerReceiptLimited'])
         blocked = copy.deepcopy(good)
         blocked['send']['prompt']['observation'] = 'incarnation_replaced'
         with self.assertRaises(c.Stop):
-            c.validate_orca_send_receipt(blocked)
+            c.validate_orca_send_receipt(blocked, 'term_1', 'inc_1', set())
 
 
 class SafeRecordTests(unittest.TestCase):
