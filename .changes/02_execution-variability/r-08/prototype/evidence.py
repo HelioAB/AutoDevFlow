@@ -103,11 +103,37 @@ def tool(call, output, cmd):
 
 
 def verify(turn, request, sender, handle, cmd, answer, a, c):
-    user, check, mail, action, output, final = turn['items']
+    items = turn['items']
+    if items[0].get('role') == 'developer':
+        skills = text(items[0], 'developer')
+        require(skills.startswith('<skills_instructions>') and
+                skills.endswith('</skills_instructions>') and a not in skills and c not in skills,
+                'unexpected developer context')
+        items = items[1:]
+    user, *setup, check, mail, action, output, final = items
+    # The Orca skill may be loaded before the worker opens its mailbox.
+    allowed = [f'cat {ROOT.home()}/.agents/skills/orca-cli/SKILL.md',
+               'echo "ORCA_CLI_COMMAND=$ORCA_CLI_COMMAND"; echo "ORCA_DEV_REPO_ROOT=$ORCA_DEV_REPO_ROOT"; echo "ORCA_TERMINAL_HANDLE=$ORCA_TERMINAL_HANDLE"',
+               'orca skills get orca-cli']
+    require(len(setup) % 2 == 0, 'skill pairs')
+    for call, result in zip(setup[::2], setup[1::2]):
+        name = json.loads(call['arguments'])['cmd']
+        require(name in allowed, 'unexpected pre-mail command')
+        allowed = allowed[allowed.index(name)+1:]
+        data = tool(call, result, name)
+        require(a not in data and c not in data, 'skill leak')
     require(text(user, 'user') == notification(handle), 'native wake')
-    body = tool(check, mail, 'orca orchestration check --terminal ' + handle)
-    header = f"{request['id']} dispatch from {sender}\n  {request['subject']}\n  "
-    require(body.rstrip('\n') == header + request['body'], 'wrong mail')
+    command = 'orca orchestration check --terminal ' + handle
+    actual = json.loads(check['arguments'])['cmd']
+    if actual in (command + ' --json', 'orca orchestration check --json --terminal ' + handle):
+        body = json.loads(tool(check, mail, actual))
+        expected_mail = dict(id=request['id'], type='dispatch', subject=request['subject'],
+                             body=request['body'], **{'from': sender})
+        require(body == dict(ok=True, result=dict(messages=[expected_mail])), 'wrong JSON mail')
+    else:
+        body = tool(check, mail, command)
+        header = f"{request['id']} dispatch from {sender}\n  {request['subject']}\n  "
+        require(body.rstrip('\n') == header + request['body'], 'wrong mail')
     data = tool(action, output, cmd)
     phase = request['phase']
     if phase == 'review':

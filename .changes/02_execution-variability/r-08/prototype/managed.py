@@ -25,6 +25,22 @@ def require(condition, reason):
         raise Stop(reason)
 
 
+def overrides(name):
+    target = old.PROFILES[name]
+    return ['-m', target['model'], '-c', f'model_reasoning_effort="{target["effort"]}"']
+
+
+def effective(name, config, models):
+    target = old.PROFILES[name]
+    selected, = [item for item in models if item['slug'] == target['model']]
+    require(any(level['effort'] == target['effort']
+                for level in selected['supported_reasoning_levels']), 'unsupported effort')
+    planned = dict(config, model=target['model'], model_reasoning_effort=target['effort'])
+    result = old.validate_profile_data(name, planned, [item['slug'] for item in models])
+    return dict(result, defaultModel=config.get('model'),
+                defaultEffort=config.get('model_reasoning_effort'), argv=overrides(name))
+
+
 def profiles():
     result = {}
     for name in ('ds', 'glm'):
@@ -41,7 +57,8 @@ def profiles():
             config = old.tomllib.loads(path.read_text())
             require(config['model_catalog_json'] == str(HOME / 'codex-switch' / (name+'.json')),
                     'catalog')
-            result[name] = old.load_profile_runtime(name, HOME)
+            models = json.loads(Path(config['model_catalog_json']).read_text())['models']
+            result[name] = effective(name, config, models)
         except Exception:
             raise Stop(name + ' profile') from None
     return result
@@ -117,8 +134,8 @@ def identity(handle, pid, wid, profile, label=None):
     require(sid and list(inv['sessions'].values()).count(sid) == 1, 'session')
     ep = dict(handle=handle, pid=pid, sessionId=sid)
     live = old.live_identity(ep, profile, ROOT, profile, api_fn=api,
-                             config_loader=lambda p: old.load_profile_runtime(p, HOME))
-    expected = '/opt/homebrew/bin/codex -p ' + profile + ' -m ' + old.PROFILES[profile]['model']
+                             config_loader=lambda p: profiles()[p])
+    expected = '/opt/homebrew/bin/codex -p ' + profile + ' ' + ' '.join(overrides(profile))
     if label:
         expected += ' ' + old.READY_USER
     require(live['command'] == expected and live['worktreeId'] == wid
@@ -166,10 +183,16 @@ class Managed:
                  controllerPid=os.getpid())
         start = time.time()
         command = shlex.join(['exec', 'env', '-u', 'CODEX_HOME',
-                              str(Path.home() / '.local/bin/codex-glm'), old.READY_USER])
+                              str(Path.home() / '.local/bin/codex-glm'), *overrides('glm'), old.READY_USER])
         raw = api('terminal', 'create', '--worktree', 'id:' + self.wid,
                   '--title', label, '--command', command)
-        receipt, err = old.verify_terminal_receipt(raw, ROOT)
+        terminal = raw['terminal']
+        # Orca create provides paneKey, while show reports tabId and leafId.
+        tab, sep, leaf = (terminal.get('paneKey') or '').partition(':')
+        require(tab and sep and leaf and ':' not in leaf and tab == terminal.get('tabId'),
+                'receipt pane')
+        normalized = {'terminal': {'leafId': leaf, **terminal}}
+        receipt, err = old.verify_terminal_receipt(normalized, ROOT)
         require(not err and receipt['worktreeId'] == self.wid, 'create receipt')
         self.log('created', receipt=receipt, prompt=old.READY_USER)
         h = receipt['handle']

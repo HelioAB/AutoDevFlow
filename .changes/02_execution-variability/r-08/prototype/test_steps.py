@@ -141,6 +141,41 @@ class Flow(unittest.TestCase):
         self.finish()
         self.assertEqual(len(self.t.io.sent), 1)
 
+    def test_warning_needs_consumption(self):
+        with patch.object(self.t.io, 'send', return_value=dict(messageId='msg_1', warnings=['notice'])):
+            self.go('send impl')
+        self.assertEqual(self.t.step('wait')['status'], 'pending')
+
+    def test_json_mail(self):
+        _, rows = self.deliver()
+        t = evidence.turns(rows)[-1]
+        a, c = self.t.values
+        h = self.t.worker[0]['handle']
+        args = (t, self.t.request, 'term_DS', h, command(self.t.directory, 'impl', a),
+                t['reply'], a, c)
+        item = dict(self.t.request, type='dispatch', **{'from':'term_DS'})
+        del item['phase']
+        for messages in ([item], [item, item], [dict(item, body='wrong')]):
+            t['items'][1:3] = pair('s', 'orca orchestration check --terminal '+h+' --json',
+                                  json.dumps(dict(ok=True,result=dict(messages=messages))))
+            if messages == [item]:
+                evidence.verify(*args)
+            else:
+                with self.assertRaises(m.Stop):
+                    evidence.verify(*args)
+
+    def test_setup(self):
+        _, rows = self.deliver()
+        t = evidence.turns(rows)[-1]
+        t['items'][1:1] = pair('s', 'orca skills get orca-cli', 'guide')
+        a, c = self.t.values
+        args = (t, self.t.request, 'term_DS', self.t.worker[0]['handle'],
+                command(self.t.directory, 'impl', a), t['reply'], a, c)
+        evidence.verify(*args)
+        t['items'][1:3] = pair('s', 'cat history', 'guide')
+        with self.assertRaises(m.Stop):
+            evidence.verify(*args)
+
     def test_mail_target(self):
         with patch.object(self.t.io, 'send', return_value=dict(messageId='msg_1', to='other')):
             self.reject('send impl')
@@ -286,9 +321,10 @@ class Launch(unittest.TestCase):
         self.assertEqual(sum(c.args[1]=='create' for c in self.api.call_args_list), 1)
 
     def test_launch_receipt_to_ready(self):
+        del self.terminal['leafId']
         snap = Fake(None).launch('worker')[1]
         self.api.side_effect = [dict(terminal=self.terminal), snap]
-        live = dict(self.terminal, sessionId='sid', nativeSessionId='new')
+        live = dict(self.terminal, paneKey='tab:leaf', sessionId='sid', nativeSessionId='new')
         rows = [dict(payload=dict(timestamp='2026-12-28T00:00:00Z'))]
         with (patch('managed.processes', side_effect=[{1}, {1,2}]),
               patch.object(m.old, 'ps_command', return_value='codex -p glm -m glm-5.3'),
@@ -298,7 +334,24 @@ class Launch(unittest.TestCase):
             self.assertEqual(self.io.launch('worker'), (live, snap, rows))
         cmd = self.api.call_args_list[0].args[-1]
         self.assertEqual(shlex.split(cmd), ['exec', 'env', '-u', 'CODEX_HOME',
-                         str(Path.home()/'.local/bin/codex-glm'), m.old.READY_USER])
+                         str(Path.home()/'.local/bin/codex-glm'), '-m', 'glm-5.3',
+                         '-c', 'model_reasoning_effort="high"', m.old.READY_USER])
+
+    def test_override(self):
+        self.assertEqual(m.overrides('ds'), ['-m', 'deepseek-flash', '-c',
+                                             'model_reasoning_effort="high"'])
+        data = dict(model='glm-5.4', model_reasoning_effort='low', model_provider='glm',
+                    model_providers=dict(glm=dict(name='glm', wire_api='responses',
+                        base_url=m.old.PROFILES['glm']['baseUrl'], env_key=m.old.PROFILES['glm']['envKey'])))
+        models = [dict(slug='glm-5.3', supported_reasoning_levels=[dict(effort='high')])]
+        plan = m.effective('glm', data, models)
+        self.assertEqual((plan['model'], plan['effort']), ('glm-5.3', 'high'))
+        self.assertEqual((data['model'], data['model_reasoning_effort']), ('glm-5.4', 'low'))
+        with self.assertRaises(ValueError):
+            m.effective('glm', dict(data, model_provider='ds'), models)
+        models[0]['supported_reasoning_levels'].clear()
+        with self.assertRaises(m.Stop):
+            m.effective('glm', data, models)
 
     def test_duplicate(self):
         self.before['labels'] = ['taken']
@@ -315,6 +368,11 @@ class Launch(unittest.TestCase):
     @patch('managed.processes', return_value=set())
     def test_wrong_receipt(self, _):
         self.terminal['worktreeId'] = 'other::/tmp'
+        with self.assertRaisesRegex(m.Stop, 'receipt'):
+            self.io.launch('worker')
+
+    def test_conflicting_leaf(self):
+        self.terminal['leafId'] = 'other'
         with self.assertRaisesRegex(m.Stop, 'receipt'):
             self.io.launch('worker')
 

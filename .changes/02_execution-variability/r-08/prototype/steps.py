@@ -114,8 +114,12 @@ class Trial:
                  baseline=len(baseline), nativeLines=len(rows), directory=self.directory.key)
         receipt = self.io.send(target, subject, body)
         mid, err = old.verify_mail_receipt(receipt, target['handle'], subject)
+        if isinstance(receipt, dict):
+            warnings = receipt.get('warnings') or []
+            self.log('receipt', recognized=not err, idMatches=bool(mid and receipt.get('messageId') == mid),
+                     error=bool(receipt.get('error')), warningCount=len(warnings))
         require(not err and mid not in self.ids and receipt.get('messageId') == mid
-                and not receipt.get('error') and not receipt.get('warnings'), 'receipt')
+                and not receipt.get('error') and isinstance(warnings, list), 'receipt')
         self.ids.add(mid)
         self.request = dict(id=mid, subject=subject, body=body, phase=phase)
         self.log('sent', message=mid, subject=subject)
@@ -151,7 +155,7 @@ class Trial:
             for row in rows[len(prefix):]:
                 payload = row['payload']
                 if payload.get('type') == 'function_call_output' and a in payload['output']:
-                    require(payload == turn['items'][4], 'unexpected source')
+                    require(payload == turn['items'][-2], 'unexpected source')
                 if payload.get('type') == 'message' and payload['role'] != 'assistant':
                     require(a not in json.dumps(payload), 'review input leak')
         evidence.verify(turn, self.request, self.io.ds['handle'], target['handle'],
